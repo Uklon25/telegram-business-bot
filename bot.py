@@ -17,11 +17,13 @@ import html
 import logging
 import os
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
+import aiohttp
 import aiosqlite
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
@@ -1592,6 +1594,37 @@ async def start_health_server(port: int, host: str = "0.0.0.0") -> web.AppRunner
     return runner
 
 
+# Render spins a free web service down after 15 minutes without inbound HTTP
+# traffic. A request to the service's own public URL goes through Render's
+# proxy and counts as inbound traffic, so the bot keeps itself awake.
+SELF_PING_INTERVAL = 5 * 60
+
+
+def resolve_self_ping_url() -> str | None:
+    """URL to ping periodically, or ``None`` to disable self-ping."""
+    explicit = (os.getenv("SELF_PING_URL") or "").strip()
+    if explicit:
+        return explicit
+    base = (os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if base:
+        return f"{base}/health"
+    return None
+
+
+async def self_ping_loop(url: str, interval: float = SELF_PING_INTERVAL) -> None:
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        while True:
+            await asyncio.sleep(interval)
+            try:
+                async with session.get(url) as response:
+                    logger.info("Self-ping %s -> HTTP %s", url, response.status)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning("Self-ping %s не удался: %s", url, exc)
+
+
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
@@ -1617,10 +1650,20 @@ async def main() -> None:
 
     db = Database(settings.db_path)
     runner: web.AppRunner | None = None
+    self_ping_task: asyncio.Task[None] | None = None
 
     try:
         await db.connect()
         runner = await start_health_server(settings.port)
+
+        self_ping_url = resolve_self_ping_url()
+        if self_ping_url:
+            self_ping_task = asyncio.create_task(self_ping_loop(self_ping_url))
+            logger.info(
+                "Автопинг Render: %s каждые %s с",
+                self_ping_url,
+                SELF_PING_INTERVAL,
+            )
 
         service = BusinessLogger(
             bot=bot,
@@ -1640,6 +1683,10 @@ async def main() -> None:
         )
         await dispatcher.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
     finally:
+        if self_ping_task is not None:
+            self_ping_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self_ping_task
         if runner is not None:
             await runner.cleanup()
         await db.close()
