@@ -18,12 +18,13 @@ import logging
 import os
 import time
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
 import aiosqlite
 from aiohttp import web
-from aiogram import Bot, Dispatcher, Router
+from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
@@ -32,9 +33,14 @@ from aiogram.types import (
     BufferedInputFile,
     BusinessConnection,
     BusinessMessagesDeleted,
+    CallbackQuery,
     ErrorEvent,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
     InputFile,
+    LabeledPrice,
     Message,
+    PreCheckoutQuery,
 )
 from aiogram.utils.token import TokenValidationError
 from dotenv import load_dotenv
@@ -44,6 +50,8 @@ logger = logging.getLogger("business_logger")
 # Update types requested from Telegram getUpdates.
 ALLOWED_UPDATES = [
     "message",
+    "callback_query",
+    "pre_checkout_query",
     "business_connection",
     "business_message",
     "edited_business_message",
@@ -67,6 +75,42 @@ MEDIA_TYPES = frozenset(MEDIA_LABELS)
 # Types that are forwarded to the owner's DM when the owner replies to them.
 # (Bot API has no "disappearing" flag, so any owner reply to these types triggers it.)
 REPLY_FORWARD_TYPES = frozenset({"photo", "video", "voice", "video_note"})
+
+# ---------------------------------------------------------------------------
+# Subscription (Telegram Stars)
+# ---------------------------------------------------------------------------
+
+MSK = timezone(timedelta(hours=3))
+STARS_CURRENCY = "XTR"
+EXPIRED_NOTICE_INTERVAL = 12 * 60 * 60  # remind an expired owner at most twice a day
+
+
+@dataclass(frozen=True, slots=True)
+class SubscriptionPlan:
+    id: str
+    title: str
+    days: int
+    stars: int
+    discount: str = ""
+
+    @property
+    def button_text(self) -> str:
+        text = f"{self.title} — {self.stars} Stars"
+        if self.discount:
+            text += f" ({self.discount})"
+        return text
+
+
+# Prices in Telegram Stars (XTR). Base price: 69 Stars per month.
+#   3 months: 69 * 3 = 207 -> 190 (~8% off)
+#   6 months: 69 * 6 = 414 -> 360 (~13% off)
+#   12 months: 69 * 12 = 828 -> 687 (~17% off)
+SUBSCRIPTION_PLANS: dict[str, SubscriptionPlan] = {
+    "1m": SubscriptionPlan("1m", "1 месяц", 30, 69),
+    "3m": SubscriptionPlan("3m", "3 месяца", 90, 190, "~8%"),
+    "6m": SubscriptionPlan("6m", "6 месяцев", 180, 360, "~13%"),
+    "12m": SubscriptionPlan("12m", "1 год", 365, 687, "~17%"),
+}
 
 
 # ---------------------------------------------------------------------------
@@ -365,8 +409,30 @@ def format_reply_media_caption(msg_type: str, sender_name: str, text: str | None
     return caption
 
 
-def format_welcome() -> str:
-    return (
+def format_msk(timestamp: int) -> str:
+    return datetime.fromtimestamp(timestamp, MSK).strftime("%d.%m.%Y %H:%M") + " (мск)"
+
+
+def format_subscription_line(
+    user_id: int,
+    paid_until: int,
+    *,
+    owner_id: int | None = None,
+    now: int | None = None,
+) -> str:
+    current = int(time.time()) if now is None else now
+    if paid_until > current:
+        return f"💎 Подписка активна до {format_msk(paid_until)}"
+    if owner_id is not None and user_id == owner_id:
+        # The bot owner (admin) always has access.
+        return "💎 Подписка активна"
+    if paid_until > 0:
+        return f"💎 Подписка истекла {format_msk(paid_until)}"
+    return "💎 Подписка не активна"
+
+
+def format_welcome(subscription_line: str | None = None) -> str:
+    text = (
         "✅ <b>Бот подключён!</b>\n\n"
         "Теперь я сам пришлю сюда:\n"
         "🗑️ удалённые сообщения собеседника\n"
@@ -374,6 +440,54 @@ def format_welcome() -> str:
         "⏳ исчезающие фото и видео, если ответить на них\n\n"
         "🔍 Проверьте: попросите друга написать вам и удалить сообщение."
     )
+    if subscription_line:
+        text += "\n\n" + subscription_line
+    return text
+
+
+def format_subscription_menu() -> str:
+    return "⭐ Способ оплаты: Telegram Stars\n\nВыберите тариф:"
+
+
+def format_subscription_required() -> str:
+    return (
+        "⏳ <b>Подписка не активна</b>\n\n"
+        "Уведомления об удалённых и изменённых сообщениях и пересылка исчезающих медиа "
+        "доступны по подписке.\n\n"
+        "Нажмите «💎 Подписка», чтобы выбрать тариф."
+    )
+
+
+def build_main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="💎 Подписка", callback_data="sub:menu")]
+        ]
+    )
+
+
+def build_subscription_keyboard() -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text=plan.button_text, callback_data=f"sub:buy:{plan.id}")]
+        for plan in SUBSCRIPTION_PLANS.values()
+    ]
+    rows.append([InlineKeyboardButton(text="↩ Назад", callback_data="sub:back")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def parse_subscription_payload(payload: str | None) -> tuple[SubscriptionPlan, int] | None:
+    """Parse ``sub:<plan_id>:<user_id>`` into a plan and payer id."""
+    parts = (payload or "").split(":")
+    if len(parts) != 3 or parts[0] != "sub":
+        return None
+    plan = SUBSCRIPTION_PLANS.get(parts[1])
+    if plan is None:
+        return None
+    try:
+        user_id = int(parts[2])
+    except ValueError:
+        return None
+    return plan, user_id
 
 
 # ---------------------------------------------------------------------------
@@ -410,6 +524,22 @@ CREATE TABLE IF NOT EXISTS business_connections (
     is_enabled INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS subscriptions (
+    user_id INTEGER PRIMARY KEY,
+    paid_until INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS payments (
+    charge_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    plan_id TEXT NOT NULL,
+    stars INTEGER NOT NULL,
+    days INTEGER NOT NULL,
+    paid_until INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+);
 """
 
 
@@ -420,6 +550,7 @@ class Database:
         self.path = path
         self._conn: aiosqlite.Connection | None = None
         self._delete_lock = asyncio.Lock()
+        self._subscription_lock = asyncio.Lock()
 
     @property
     def conn(self) -> aiosqlite.Connection:
@@ -599,6 +730,74 @@ class Database:
         )
         await self.conn.commit()
 
+    async def get_subscription(self, user_id: int) -> dict[str, Any] | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM subscriptions WHERE user_id = ?",
+            (user_id,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return dict(row) if row is not None else None
+
+    async def add_subscription_payment(
+        self,
+        *,
+        user_id: int,
+        plan_id: str,
+        stars: int,
+        days: int,
+        charge_id: str,
+        now: int | None = None,
+    ) -> tuple[int, bool]:
+        """Credit a paid plan and return ``(paid_until, credited)``.
+
+        A repeated ``charge_id`` (Telegram retry) is not credited twice.
+        A new period is added to the end of the current active period, so
+        renewing early does not lose already paid days.
+        """
+        timestamp = int(time.time()) if now is None else now
+        async with self._subscription_lock:
+            cursor = await self.conn.execute(
+                "SELECT 1 FROM payments WHERE charge_id = ?",
+                (charge_id,),
+            )
+            existing_payment = await cursor.fetchone()
+            await cursor.close()
+            if existing_payment is not None:
+                row = await self.get_subscription(user_id)
+                return (int(row["paid_until"]) if row else 0, False)
+
+            cursor = await self.conn.execute(
+                "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+                (user_id,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            current_until = int(row["paid_until"]) if row is not None else 0
+            paid_until = max(timestamp, current_until) + days * 86400
+
+            await self.conn.execute(
+                """
+                INSERT INTO subscriptions (user_id, paid_until, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    paid_until = excluded.paid_until,
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, paid_until, timestamp),
+            )
+            await self.conn.execute(
+                """
+                INSERT INTO payments (
+                    charge_id, user_id, plan_id, stars, days, paid_until, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (charge_id, user_id, plan_id, stars, days, paid_until, timestamp),
+            )
+            await self.conn.commit()
+            return paid_until, True
+
 
 # ---------------------------------------------------------------------------
 # Bot handlers
@@ -621,8 +820,15 @@ class BusinessLogger:
         self.owner_id = owner_id
         # connection_id -> (owner user id, owner DM chat id)
         self._owner_cache: dict[str, tuple[int, int]] = {}
+        # user_id -> timestamp of the last "subscription required" notice
+        self._expired_notified_at: dict[int, int] = {}
         self.router = Router(name="business_logger")
+        self.router.message.register(self.handle_successful_payment, F.successful_payment)
         self.router.message.register(self.handle_start, CommandStart())
+        self.router.pre_checkout_query.register(self.handle_pre_checkout_query)
+        self.router.callback_query.register(
+            self.handle_callback_query, F.data.startswith("sub:")
+        )
         self.router.business_connection.register(self.handle_business_connection)
         self.router.business_message.register(self.handle_business_message)
         self.router.edited_business_message.register(self.handle_edited_business_message)
@@ -673,9 +879,40 @@ class BusinessLogger:
         )
         return owner_user, owner_chat
 
+    async def _subscription_line(self, user_id: int) -> str:
+        row = await self.db.get_subscription(user_id)
+        paid_until = int(row["paid_until"]) if row is not None else 0
+        return format_subscription_line(user_id, paid_until, owner_id=self.owner_id)
+
+    async def _has_access(self, user_id: int) -> bool:
+        """OWNER_ID is the admin and always has access; others need a paid plan."""
+        if user_id == self.owner_id:
+            return True
+        row = await self.db.get_subscription(user_id)
+        paid_until = int(row["paid_until"]) if row is not None else 0
+        return paid_until > int(time.time())
+
+    async def _notify_subscription_required(self, user_id: int, chat_id: int) -> None:
+        now = int(time.time())
+        last = self._expired_notified_at.get(user_id, 0)
+        if now - last < EXPIRED_NOTICE_INTERVAL:
+            return
+        self._expired_notified_at[user_id] = now
+        await self._send_text(
+            format_subscription_required(),
+            chat_id=chat_id,
+            reply_markup=build_main_keyboard(),
+        )
+
     # ----- sending helpers -------------------------------------------------
 
-    async def _send_text(self, text: str, chat_id: int | None = None) -> bool:
+    async def _send_text(
+        self,
+        text: str,
+        chat_id: int | None = None,
+        *,
+        reply_markup: InlineKeyboardMarkup | None = None,
+    ) -> bool:
         """Send an HTML message to the owner's private chat with the bot."""
         target = self.owner_id if chat_id is None else chat_id
         try:
@@ -683,6 +920,7 @@ class BusinessLogger:
                 chat_id=target,
                 text=text,
                 parse_mode=ParseMode.HTML,
+                reply_markup=reply_markup,
             )
             return True
         except Exception:
@@ -878,13 +1116,185 @@ class BusinessLogger:
     # ----- handlers --------------------------------------------------------
 
     async def handle_start(self, message: Message) -> None:
-        """/start in the bot DM: send the onboarding message."""
+        """/start in the bot DM: send the onboarding message and subscription status."""
         if message.from_user is None:
             return
+        user_id = message.from_user.id
         await self._send_text(
-            format_welcome(),
-            chat_id=message.from_user.id,
+            format_welcome(await self._subscription_line(user_id)),
+            chat_id=user_id,
+            reply_markup=build_main_keyboard(),
         )
+
+    async def _edit_or_send(
+        self,
+        callback: CallbackQuery,
+        text: str,
+        reply_markup: InlineKeyboardMarkup,
+    ) -> None:
+        message = callback.message
+        if message is not None:
+            try:
+                await self.bot.edit_message_text(
+                    chat_id=message.chat.id,
+                    message_id=message.message_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                )
+                return
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return
+                logger.warning("Не удалось изменить сообщение меню, отправляю новое")
+            except Exception:
+                logger.warning("Не удалось изменить сообщение меню, отправляю новое")
+        await self._send_text(
+            text,
+            chat_id=callback.from_user.id,
+            reply_markup=reply_markup,
+        )
+
+    async def handle_callback_query(self, callback: CallbackQuery) -> None:
+        data = callback.data or ""
+        user_id = callback.from_user.id
+
+        if data == "sub:menu":
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_subscription_menu(),
+                build_subscription_keyboard(),
+            )
+            return
+
+        if data == "sub:back":
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_welcome(await self._subscription_line(user_id)),
+                build_main_keyboard(),
+            )
+            return
+
+        if data.startswith("sub:buy:"):
+            plan = SUBSCRIPTION_PLANS.get(data.split(":", 2)[2])
+            if plan is None:
+                await callback.answer("Тариф не найден. Откройте меню заново.", show_alert=True)
+                return
+            await callback.answer()
+            await self._send_invoice(user_id, plan)
+            return
+
+        await callback.answer()
+
+    async def _send_invoice(self, user_id: int, plan: SubscriptionPlan) -> None:
+        payload = f"sub:{plan.id}:{user_id}"
+        try:
+            await self.bot.send_invoice(
+                chat_id=user_id,
+                title=f"Подписка на {plan.title}",
+                description=f"Доступ к боту на {plan.title} ({plan.days} дн.).",
+                payload=payload,
+                provider_token="",
+                currency=STARS_CURRENCY,
+                prices=[LabeledPrice(label=plan.title, amount=plan.stars)],
+            )
+        except Exception:
+            logger.exception("Не удалось выставить счёт на подписку для %s", user_id)
+
+    async def handle_pre_checkout_query(self, query: PreCheckoutQuery) -> None:
+        parsed = parse_subscription_payload(query.invoice_payload)
+        valid = (
+            parsed is not None
+            and parsed[1] == query.from_user.id
+            and query.currency == STARS_CURRENCY
+            and query.total_amount == parsed[0].stars
+        )
+        if not valid:
+            logger.warning(
+                "Отклонён pre_checkout_query от %s: payload=%s currency=%s amount=%s",
+                query.from_user.id,
+                query.invoice_payload,
+                query.currency,
+                query.total_amount,
+            )
+            await self.bot.answer_pre_checkout_query(
+                query.id,
+                ok=False,
+                error_message="Тариф устарел. Вернитесь в меню и выберите тариф заново.",
+            )
+            return
+        await self.bot.answer_pre_checkout_query(query.id, ok=True)
+
+    async def handle_successful_payment(self, message: Message) -> None:
+        payment = message.successful_payment
+        if payment is None or message.from_user is None:
+            return
+        user_id = message.from_user.id
+        parsed = parse_subscription_payload(payment.invoice_payload)
+        if parsed is None or parsed[1] != user_id or payment.currency != STARS_CURRENCY:
+            logger.warning(
+                "Неожиданный платёж от %s: payload=%s currency=%s amount=%s",
+                user_id,
+                payment.invoice_payload,
+                payment.currency,
+                payment.total_amount,
+            )
+            return
+        plan = parsed[0]
+        if payment.total_amount != plan.stars:
+            logger.warning(
+                "Сумма платежа не совпадает с тарифом: user=%s plan=%s amount=%s expected=%s",
+                user_id,
+                plan.id,
+                payment.total_amount,
+                plan.stars,
+            )
+            return
+
+        charge_id = payment.telegram_payment_charge_id or f"payload:{payment.invoice_payload}"
+        paid_until, credited = await self.db.add_subscription_payment(
+            user_id=user_id,
+            plan_id=plan.id,
+            stars=plan.stars,
+            days=plan.days,
+            charge_id=charge_id,
+        )
+        if not credited:
+            logger.info("Повторный платёж %s для %s — повторно не начисляю", charge_id, user_id)
+            return
+
+        self._expired_notified_at.pop(user_id, None)
+        logger.info(
+            "Оплачена подписка: user=%s plan=%s stars=%s paid_until=%s charge=%s",
+            user_id,
+            plan.id,
+            plan.stars,
+            paid_until,
+            charge_id,
+        )
+        await self._send_text(
+            "✅ <b>Оплата прошла!</b>\n\n"
+            f"Тариф: <b>{html.escape(plan.title)}</b> — {plan.stars} ⭐\n"
+            f"💎 Подписка активна до {format_msk(paid_until)}\n\n"
+            "Спасибо! Уведомления уже работают.",
+            chat_id=user_id,
+            reply_markup=build_main_keyboard(),
+        )
+        if user_id != self.owner_id:
+            username = (
+                f"@{message.from_user.username}"
+                if message.from_user.username
+                else f"id {user_id}"
+            )
+            await self._send_text(
+                "💰 <b>Новый платёж</b>\n\n"
+                f"👤 {html.escape(username)}\n"
+                f"📦 {html.escape(plan.title)} — {plan.stars} ⭐\n"
+                f"💎 Подписка до {format_msk(paid_until)}",
+                chat_id=self.owner_id,
+            )
 
     async def handle_business_connection(self, connection: BusinessConnection) -> None:
         previous = await self.db.get_connection(connection.id)
@@ -909,7 +1319,12 @@ class BusinessLogger:
         # or after being disabled), not on every repeated connection update.
         was_enabled = bool(previous and previous.get("is_enabled"))
         if connection.is_enabled and not was_enabled:
-            await self._send_text(format_welcome(), chat_id=owner_chat)
+            line = await self._subscription_line(connection.user.id)
+            await self._send_text(
+                format_welcome(line),
+                chat_id=owner_chat,
+                reply_markup=build_main_keyboard(),
+            )
 
     async def handle_business_message(self, message: Message) -> None:
         owner_user, owner_chat = await self._resolve_owner(message.business_connection_id)
@@ -944,6 +1359,10 @@ class BusinessLogger:
         replied_record = parse_message(replied, owner_user)
         if await self.db.get_message(replied_record.chat_id, replied_record.message_id) is None:
             await self.db.upsert_message(replied_record)
+
+        if not await self._has_access(owner_user):
+            await self._notify_subscription_required(owner_user, owner_chat)
+            return
 
         msg_type, file_id, text = extract_content(replied)
         _, sender_name, _ = extract_sender(replied, owner_user)
@@ -1048,6 +1467,10 @@ class BusinessLogger:
             if old_signature == new_signature:
                 return
 
+        if not await self._has_access(owner_user):
+            await self._notify_subscription_required(owner_user, owner_chat)
+            return
+
         notification = format_edit_notification(record, old)
         await self._send_text(notification, chat_id=owner_chat)
 
@@ -1104,6 +1527,10 @@ class BusinessLogger:
                 "Удаление chat=%s: только исходящие сообщения владельца, уведомление не нужно",
                 chat_id,
             )
+            return
+
+        if not await self._has_access(owner_user):
+            await self._notify_subscription_required(owner_user, owner_chat)
             return
 
         text_rows = [row for row in to_notify if row.get("msg_type") not in MEDIA_TYPES]
