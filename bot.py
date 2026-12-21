@@ -30,7 +30,7 @@ from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import CommandStart
+from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
     BusinessConnection,
@@ -112,6 +112,30 @@ SUBSCRIPTION_PLANS: dict[str, SubscriptionPlan] = {
     "3m": SubscriptionPlan("3m", "3 месяца", 90, 190, "~8%"),
     "6m": SubscriptionPlan("6m", "6 месяцев", 180, 360, "~13%"),
     "12m": SubscriptionPlan("12m", "1 год", 365, 687, "~17%"),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class AdminGrantPlan:
+    """A subscription term an admin can grant by user ID for free."""
+
+    id: str
+    title: str
+    days: int = 0
+    forever: bool = False
+
+    @property
+    def button_text(self) -> str:
+        if self.forever:
+            return "♾ Навсегда"
+        return f"📅 {self.title}"
+
+
+# Admin grant options: 1 month, 3 months, or forever.
+ADMIN_GRANT_PLANS: dict[str, AdminGrantPlan] = {
+    "1m": AdminGrantPlan("1m", "1 месяц", 30),
+    "3m": AdminGrantPlan("3m", "3 месяца", 90),
+    "forever": AdminGrantPlan("forever", "Навсегда", 0, True),
 }
 
 
@@ -421,8 +445,11 @@ def format_subscription_line(
     *,
     owner_id: int | None = None,
     now: int | None = None,
+    lifetime: bool = False,
 ) -> str:
     current = int(time.time()) if now is None else now
+    if lifetime:
+        return "💎 Подписка активна навсегда"
     if paid_until > current:
         return f"💎 Подписка активна до {format_msk(paid_until)}"
     if owner_id is not None and user_id == owner_id:
@@ -492,6 +519,54 @@ def parse_subscription_payload(payload: str | None) -> tuple[SubscriptionPlan, i
     return plan, user_id
 
 
+def parse_telegram_user_id(raw: str | None) -> int | None:
+    """Return a positive Telegram user ID from decimal digits, or ``None``."""
+    value = (raw or "").strip()
+    if not value or not value.isascii() or not value.isdigit():
+        return None
+    user_id = int(value)
+    if not 1 <= user_id <= 2**63 - 1:
+        return None
+    return user_id
+
+
+def format_admin_grant_menu(user_id: int, subscription_line: str | None = None) -> str:
+    text = (
+        "🛠 <b>Выдача подписки</b>\n\n"
+        f"👤 Пользователь: <code>{user_id}</code>"
+    )
+    if subscription_line:
+        text += "\n" + subscription_line
+    text += "\n\nВыберите срок подписки:"
+    return text
+
+
+def build_admin_grant_keyboard(user_id: int) -> InlineKeyboardMarkup:
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=plan.button_text,
+                callback_data=f"adm:plan:{user_id}:{plan.id}",
+            )
+        ]
+        for plan in ADMIN_GRANT_PLANS.values()
+    ]
+    rows.append([InlineKeyboardButton(text="↩ Отмена", callback_data="adm:cancel")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def parse_admin_grant_payload(payload: str | None) -> tuple[int, AdminGrantPlan] | None:
+    """Parse ``adm:plan:<user_id>:<plan_id>`` into a target user and plan."""
+    parts = (payload or "").split(":")
+    if len(parts) != 4 or parts[0] != "adm" or parts[1] != "plan":
+        return None
+    user_id = parse_telegram_user_id(parts[2])
+    plan = ADMIN_GRANT_PLANS.get(parts[3])
+    if user_id is None or plan is None:
+        return None
+    return user_id, plan
+
+
 # ---------------------------------------------------------------------------
 # SQLite storage
 # ---------------------------------------------------------------------------
@@ -530,6 +605,7 @@ CREATE TABLE IF NOT EXISTS business_connections (
 CREATE TABLE IF NOT EXISTS subscriptions (
     user_id INTEGER PRIMARY KEY,
     paid_until INTEGER NOT NULL DEFAULT 0,
+    lifetime INTEGER NOT NULL DEFAULT 0,
     updated_at INTEGER NOT NULL
 );
 
@@ -574,7 +650,18 @@ class Database:
         await self._conn.execute("PRAGMA synchronous=NORMAL")
         await self._conn.execute("PRAGMA busy_timeout=5000")
         await self._conn.executescript(SCHEMA)
+        await self._migrate()
         await self._conn.commit()
+
+    async def _migrate(self) -> None:
+        """Bring databases created by older versions up to the current schema."""
+        cursor = await self._conn.execute("PRAGMA table_info(subscriptions)")
+        columns = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        if "lifetime" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE subscriptions ADD COLUMN lifetime INTEGER NOT NULL DEFAULT 0"
+            )
 
     async def close(self) -> None:
         if self._conn is not None:
@@ -755,7 +842,8 @@ class Database:
 
         A repeated ``charge_id`` (Telegram retry) is not credited twice.
         A new period is added to the end of the current active period, so
-        renewing early does not lose already paid days.
+        renewing early does not lose already paid days. A lifetime subscription
+        is never downgraded by a payment.
         """
         timestamp = int(time.time()) if now is None else now
         async with self._subscription_lock:
@@ -770,23 +858,29 @@ class Database:
                 return (int(row["paid_until"]) if row else 0, False)
 
             cursor = await self.conn.execute(
-                "SELECT paid_until FROM subscriptions WHERE user_id = ?",
+                "SELECT paid_until, lifetime FROM subscriptions WHERE user_id = ?",
                 (user_id,),
             )
             row = await cursor.fetchone()
             await cursor.close()
             current_until = int(row["paid_until"]) if row is not None else 0
-            paid_until = max(timestamp, current_until) + days * 86400
+            lifetime = int(row["lifetime"]) if row is not None else 0
+            if lifetime:
+                # Already active forever: keep the lifetime status and period.
+                paid_until = current_until
+            else:
+                paid_until = max(timestamp, current_until) + days * 86400
 
             await self.conn.execute(
                 """
-                INSERT INTO subscriptions (user_id, paid_until, updated_at)
-                VALUES (?, ?, ?)
+                INSERT INTO subscriptions (user_id, paid_until, lifetime, updated_at)
+                VALUES (?, ?, ?, ?)
                 ON CONFLICT(user_id) DO UPDATE SET
                     paid_until = excluded.paid_until,
+                    lifetime = MAX(subscriptions.lifetime, excluded.lifetime),
                     updated_at = excluded.updated_at
                 """,
-                (user_id, paid_until, timestamp),
+                (user_id, paid_until, lifetime, timestamp),
             )
             await self.conn.execute(
                 """
@@ -799,6 +893,54 @@ class Database:
             )
             await self.conn.commit()
             return paid_until, True
+
+    async def grant_subscription(
+        self,
+        *,
+        user_id: int,
+        plan_id: str,
+        days: int = 0,
+        forever: bool = False,
+        now: int | None = None,
+    ) -> tuple[int, bool]:
+        """Grant a free subscription from the admin.
+
+        Returns ``(paid_until, lifetime)``. A timed grant extends the current
+        active period (or starts from now if it expired), just like a paid
+        renewal. A lifetime grant sets ``lifetime = 1`` and is never downgraded
+        by a later timed grant.
+        """
+        timestamp = int(time.time()) if now is None else now
+        async with self._subscription_lock:
+            cursor = await self.conn.execute(
+                "SELECT paid_until, lifetime FROM subscriptions WHERE user_id = ?",
+                (user_id,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            current_until = int(row["paid_until"]) if row is not None else 0
+            was_lifetime = bool(row["lifetime"]) if row is not None else False
+
+            if forever or was_lifetime:
+                lifetime = 1
+                paid_until = 0
+            else:
+                lifetime = 0
+                paid_until = max(timestamp, current_until) + days * 86400
+
+            await self.conn.execute(
+                """
+                INSERT INTO subscriptions (user_id, paid_until, lifetime, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    paid_until = excluded.paid_until,
+                    lifetime = MAX(subscriptions.lifetime, excluded.lifetime),
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, paid_until, lifetime, timestamp),
+            )
+            await self.conn.commit()
+            return paid_until, bool(lifetime)
 
 
 # ---------------------------------------------------------------------------
@@ -824,12 +966,20 @@ class BusinessLogger:
         self._owner_cache: dict[str, tuple[int, int]] = {}
         # user_id -> timestamp of the last "subscription required" notice
         self._expired_notified_at: dict[int, int] = {}
+        # Admin ID waiting for a user ID after /grant without arguments.
+        self._awaiting_grant_for: int | None = None
         self.router = Router(name="business_logger")
         self.router.message.register(self.handle_successful_payment, F.successful_payment)
         self.router.message.register(self.handle_start, CommandStart())
+        self.router.message.register(self.handle_grant_command, Command("grant", "admin"))
+        self.router.message.register(self.handle_cancel_command, Command("cancel"))
+        self.router.message.register(self.handle_admin_grant_user_id, F.text)
         self.router.pre_checkout_query.register(self.handle_pre_checkout_query)
         self.router.callback_query.register(
             self.handle_callback_query, F.data.startswith("sub:")
+        )
+        self.router.callback_query.register(
+            self.handle_admin_callback, F.data.startswith("adm:")
         )
         self.router.business_connection.register(self.handle_business_connection)
         self.router.business_message.register(self.handle_business_message)
@@ -884,14 +1034,24 @@ class BusinessLogger:
     async def _subscription_line(self, user_id: int) -> str:
         row = await self.db.get_subscription(user_id)
         paid_until = int(row["paid_until"]) if row is not None else 0
-        return format_subscription_line(user_id, paid_until, owner_id=self.owner_id)
+        lifetime = bool(row["lifetime"]) if row is not None else False
+        return format_subscription_line(
+            user_id,
+            paid_until,
+            owner_id=self.owner_id,
+            lifetime=lifetime,
+        )
 
     async def _has_access(self, user_id: int) -> bool:
         """OWNER_ID is the admin and always has access; others need a paid plan."""
         if user_id == self.owner_id:
             return True
         row = await self.db.get_subscription(user_id)
-        paid_until = int(row["paid_until"]) if row is not None else 0
+        if row is None:
+            return False
+        if row["lifetime"]:
+            return True
+        paid_until = int(row["paid_until"])
         return paid_until > int(time.time())
 
     async def _notify_subscription_required(self, user_id: int, chat_id: int) -> None:
@@ -1128,6 +1288,67 @@ class BusinessLogger:
             reply_markup=build_main_keyboard(),
         )
 
+    async def _send_admin_grant_menu(self, target_id: int, chat_id: int) -> None:
+        status_line = await self._subscription_line(target_id)
+        await self._send_text(
+            format_admin_grant_menu(target_id, status_line),
+            chat_id=chat_id,
+            reply_markup=build_admin_grant_keyboard(target_id),
+        )
+
+    async def handle_grant_command(self, message: Message) -> None:
+        """/grant [user_id] — let the admin grant a subscription by Telegram ID."""
+        if message.from_user is None or message.from_user.id != self.owner_id:
+            return
+        parts = (message.text or "").split(maxsplit=1)
+        raw_id = parts[1].strip() if len(parts) > 1 else ""
+        if not raw_id:
+            self._awaiting_grant_for = self.owner_id
+            await self._send_text(
+                "🛠 <b>Выдача подписки</b>\n\n"
+                "Введите Telegram ID пользователя (только цифры).\n"
+                "Например: <code>123456789</code>\n\n"
+                "Для отмены: /cancel",
+                chat_id=self.owner_id,
+            )
+            return
+        target_id = parse_telegram_user_id(raw_id)
+        if target_id is None:
+            self._awaiting_grant_for = self.owner_id
+            await self._send_text(
+                "❌ Некорректный ID. Отправьте положительное число цифрами, "
+                "например <code>123456789</code>.\n\nДля отмены: /cancel",
+                chat_id=self.owner_id,
+            )
+            return
+        self._awaiting_grant_for = None
+        await self._send_admin_grant_menu(target_id, chat_id=self.owner_id)
+
+    async def handle_admin_grant_user_id(self, message: Message) -> None:
+        """Receive the user ID typed by the admin after /grant."""
+        if message.from_user is None or message.from_user.id != self.owner_id:
+            return
+        if self._awaiting_grant_for != self.owner_id:
+            return
+        target_id = parse_telegram_user_id(message.text)
+        if target_id is None:
+            await self._send_text(
+                "❌ Некорректный ID. Отправьте положительное число цифрами, "
+                "например <code>123456789</code>.\n\nДля отмены: /cancel",
+                chat_id=self.owner_id,
+            )
+            return
+        self._awaiting_grant_for = None
+        await self._send_admin_grant_menu(target_id, chat_id=self.owner_id)
+
+    async def handle_cancel_command(self, message: Message) -> None:
+        if message.from_user is None or message.from_user.id != self.owner_id:
+            return
+        if self._awaiting_grant_for is None:
+            return
+        self._awaiting_grant_for = None
+        await self._send_text("❌ Выдача подписки отменена.", chat_id=self.owner_id)
+
     async def _edit_or_send(
         self,
         callback: CallbackQuery,
@@ -1189,6 +1410,83 @@ class BusinessLogger:
             return
 
         await callback.answer()
+
+    async def handle_admin_callback(self, callback: CallbackQuery) -> None:
+        """Admin-only buttons for granting a subscription by user ID."""
+        data = callback.data or ""
+        if callback.from_user.id != self.owner_id:
+            await callback.answer("Недоступно.", show_alert=True)
+            return
+
+        if data == "adm:cancel":
+            self._awaiting_grant_for = None
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                "❌ Выдача подписки отменена.",
+                build_main_keyboard(),
+            )
+            return
+
+        parsed = parse_admin_grant_payload(data)
+        if parsed is None:
+            await callback.answer(
+                "Кнопка устарела. Откройте /grant заново.",
+                show_alert=True,
+            )
+            return
+
+        target_id, plan = parsed
+        await callback.answer()
+        paid_until, lifetime = await self.db.grant_subscription(
+            user_id=target_id,
+            plan_id=plan.id,
+            days=plan.days,
+            forever=plan.forever,
+        )
+        self._expired_notified_at.pop(target_id, None)
+        status_line = format_subscription_line(
+            target_id,
+            paid_until,
+            owner_id=self.owner_id,
+            lifetime=lifetime,
+        )
+        logger.info(
+            "Админ %s выдал подписку: user=%s plan=%s lifetime=%s paid_until=%s",
+            self.owner_id,
+            target_id,
+            plan.id,
+            lifetime,
+            paid_until,
+        )
+
+        if lifetime:
+            details = status_line
+        else:
+            details = (
+                f"📦 Тариф: <b>{html.escape(plan.title)}</b>\n"
+                f"{status_line}"
+            )
+
+        notified = await self._send_text(
+            "🎁 <b>Вам активирована подписка!</b>\n\n"
+            f"{details}\n\n"
+            "Уведомления об удалённых и изменённых сообщениях уже работают.",
+            chat_id=target_id,
+            reply_markup=build_main_keyboard(),
+        )
+
+        admin_text = (
+            "✅ <b>Подписка начислена</b>\n\n"
+            f"👤 ID: <code>{target_id}</code>\n"
+            f"{details}"
+        )
+        if not notified:
+            admin_text += (
+                "\n\n⚠️ <i>Уведомление пользователю не отправлено: "
+                "возможно, он ещё не запускал бота.</i>"
+            )
+        await self._edit_or_send(callback, admin_text, build_main_keyboard())
 
     async def _send_invoice(self, user_id: int, plan: SubscriptionPlan) -> None:
         payload = f"sub:{plan.id}:{user_id}"
@@ -1276,10 +1574,11 @@ class BusinessLogger:
             paid_until,
             charge_id,
         )
+        status_line = await self._subscription_line(user_id)
         await self._send_text(
             "✅ <b>Оплата прошла!</b>\n\n"
             f"Тариф: <b>{html.escape(plan.title)}</b> — {plan.stars} ⭐\n"
-            f"💎 Подписка активна до {format_msk(paid_until)}\n\n"
+            f"{status_line}\n\n"
             "Спасибо! Уведомления уже работают.",
             chat_id=user_id,
             reply_markup=build_main_keyboard(),
@@ -1294,7 +1593,7 @@ class BusinessLogger:
                 "💰 <b>Новый платёж</b>\n\n"
                 f"👤 {html.escape(username)}\n"
                 f"📦 {html.escape(plan.title)} — {plan.stars} ⭐\n"
-                f"💎 Подписка до {format_msk(paid_until)}",
+                f"{status_line}",
                 chat_id=self.owner_id,
             )
 
