@@ -80,7 +80,6 @@ class Settings:
     owner_id: int
     port: int
     db_path: str
-    subscription_until: str = ""
 
 
 def load_settings() -> Settings:
@@ -110,15 +109,8 @@ def load_settings() -> Settings:
         raise ValueError("PORT должен быть в диапазоне 1..65535.")
 
     db_path = (os.getenv("DB_PATH") or "messages.db").strip() or "messages.db"
-    subscription_until = (os.getenv("SUBSCRIPTION_UNTIL") or "").strip()
 
-    return Settings(
-        bot_token=bot_token,
-        owner_id=owner_id,
-        port=port,
-        db_path=db_path,
-        subscription_until=subscription_until,
-    )
+    return Settings(bot_token=bot_token, owner_id=owner_id, port=port, db_path=db_path)
 
 
 def configure_logging() -> None:
@@ -373,8 +365,8 @@ def format_reply_media_caption(msg_type: str, sender_name: str, text: str | None
     return caption
 
 
-def format_welcome(subscription_until: str | None = None) -> str:
-    text = (
+def format_welcome() -> str:
+    return (
         "✅ <b>Бот подключён!</b>\n\n"
         "Теперь я сам пришлю сюда:\n"
         "🗑️ удалённые сообщения собеседника\n"
@@ -382,9 +374,6 @@ def format_welcome(subscription_until: str | None = None) -> str:
         "⏳ исчезающие фото и видео, если ответить на них\n\n"
         "🔍 Проверьте: попросите друга написать вам и удалить сообщение."
     )
-    if subscription_until and subscription_until.strip():
-        text += f"\n\n💎 Подписка активна до {html.escape(subscription_until.strip())}"
-    return text
 
 
 # ---------------------------------------------------------------------------
@@ -624,14 +613,12 @@ class BusinessLogger:
         bot: Bot,
         db: Database,
         owner_id: int,
-        subscription_until: str | None = None,
     ) -> None:
         self.bot = bot
         self.db = db
         # OWNER_ID from .env is the primary owner and the fallback for updates
         # where the business connection cannot be resolved.
         self.owner_id = owner_id
-        self.subscription_until = (subscription_until or "").strip()
         # connection_id -> (owner user id, owner DM chat id)
         self._owner_cache: dict[str, tuple[int, int]] = {}
         self.router = Router(name="business_logger")
@@ -891,11 +878,11 @@ class BusinessLogger:
     # ----- handlers --------------------------------------------------------
 
     async def handle_start(self, message: Message) -> None:
-        """/start in the bot DM: send the onboarding / subscription message."""
+        """/start in the bot DM: send the onboarding message."""
         if message.from_user is None:
             return
         await self._send_text(
-            format_welcome(self.subscription_until),
+            format_welcome(),
             chat_id=message.from_user.id,
         )
 
@@ -922,7 +909,7 @@ class BusinessLogger:
         # or after being disabled), not on every repeated connection update.
         was_enabled = bool(previous and previous.get("is_enabled"))
         if connection.is_enabled and not was_enabled:
-            await self._send_text(format_welcome(self.subscription_until), chat_id=owner_chat)
+            await self._send_text(format_welcome(), chat_id=owner_chat)
 
     async def handle_business_message(self, message: Message) -> None:
         owner_user, owner_chat = await self._resolve_owner(message.business_connection_id)
@@ -1212,7 +1199,6 @@ async def main() -> None:
             bot=bot,
             db=db,
             owner_id=settings.owner_id,
-            subscription_until=settings.subscription_until,
         )
         dispatcher = Dispatcher()
         dispatcher.include_router(service.router)

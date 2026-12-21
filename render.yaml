@@ -13,8 +13,6 @@ services:
         sync: false
       - key: OWNER_ID
         sync: false
-      - key: SUBSCRIPTION_UNTIL
-        sync: false
       - key: DB_PATH
         value: messages.db
       - key: PYTHON_VERSION
