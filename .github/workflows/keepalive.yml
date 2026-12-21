@@ -3,7 +3,8 @@ name: Keep Render awake
 on:
   schedule:
     # GitHub Actions cron uses UTC and may start a few minutes late.
-    - cron: "*/5 * * * *"
+    # Offset from :00 to avoid the top-of-the-hour high-load delay.
+    - cron: "2-59/5 * * * *"
   workflow_dispatch:
 
 permissions:
