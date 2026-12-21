@@ -22,6 +22,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import quote
 
 import aiohttp
 import aiosqlite
@@ -85,6 +86,8 @@ REPLY_FORWARD_TYPES = frozenset({"photo", "video", "voice", "video_note"})
 MSK = timezone(timedelta(hours=3))
 STARS_CURRENCY = "XTR"
 EXPIRED_NOTICE_INTERVAL = 12 * 60 * 60  # remind an expired owner at most twice a day
+BRAND_NAME = "Dialog Safe"
+REFERRAL_BONUS_DAYS = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -439,6 +442,28 @@ def format_msk(timestamp: int) -> str:
     return datetime.fromtimestamp(timestamp, MSK).strftime("%d.%m.%Y %H:%M") + " (мск)"
 
 
+def subscription_kind(
+    user_id: int,
+    paid_until: int,
+    *,
+    owner_id: int | None = None,
+    now: int | None = None,
+    lifetime: bool = False,
+) -> str:
+    """Classify a subscription as lifetime/active/admin/expired/inactive."""
+    current = int(time.time()) if now is None else now
+    if lifetime:
+        return "lifetime"
+    if paid_until > current:
+        return "active"
+    if owner_id is not None and user_id == owner_id:
+        # The bot owner (admin) always has access.
+        return "admin"
+    if paid_until > 0:
+        return "expired"
+    return "inactive"
+
+
 def format_subscription_line(
     user_id: int,
     paid_until: int,
@@ -447,17 +472,62 @@ def format_subscription_line(
     now: int | None = None,
     lifetime: bool = False,
 ) -> str:
-    current = int(time.time()) if now is None else now
-    if lifetime:
+    kind = subscription_kind(
+        user_id, paid_until, owner_id=owner_id, now=now, lifetime=lifetime
+    )
+    if kind == "lifetime":
         return "💎 Подписка активна навсегда"
-    if paid_until > current:
+    if kind == "active":
         return f"💎 Подписка активна до {format_msk(paid_until)}"
-    if owner_id is not None and user_id == owner_id:
-        # The bot owner (admin) always has access.
+    if kind == "admin":
         return "💎 Подписка активна"
-    if paid_until > 0:
+    if kind == "expired":
         return f"💎 Подписка истекла {format_msk(paid_until)}"
     return "💎 Подписка не активна"
+
+
+def format_main_menu_status(
+    user_id: int,
+    paid_until: int,
+    *,
+    owner_id: int | None = None,
+    now: int | None = None,
+    lifetime: bool = False,
+) -> str:
+    kind = subscription_kind(
+        user_id, paid_until, owner_id=owner_id, now=now, lifetime=lifetime
+    )
+    if kind == "lifetime":
+        return "✅ Подписка активна навсегда"
+    if kind == "active":
+        return f"✅ Подписка активна до {format_msk(paid_until)}"
+    if kind == "admin":
+        return "✅ Подписка активна"
+    if kind == "expired":
+        return f"⏳ Подписка истекла {format_msk(paid_until)}"
+    return "⏳ Подписка не активна"
+
+
+def format_profile_status(
+    user_id: int,
+    paid_until: int,
+    *,
+    owner_id: int | None = None,
+    now: int | None = None,
+    lifetime: bool = False,
+) -> str:
+    kind = subscription_kind(
+        user_id, paid_until, owner_id=owner_id, now=now, lifetime=lifetime
+    )
+    if kind == "lifetime":
+        return "Активна навсегда"
+    if kind == "active":
+        return f"Активна до {format_msk(paid_until)}"
+    if kind == "admin":
+        return "Активна"
+    if kind == "expired":
+        return f"Истекла {format_msk(paid_until)}"
+    return "Не активна"
 
 
 def format_welcome(subscription_line: str | None = None) -> str:
@@ -474,6 +544,18 @@ def format_welcome(subscription_line: str | None = None) -> str:
     return text
 
 
+def format_main_menu(status_line: str) -> str:
+    return (
+        f"💎 <b>{BRAND_NAME}</b> — бот для защиты ваших чатов.\n\n"
+        f"{status_line}\n\n"
+        "Главное меню:"
+    )
+
+
+def format_payment_method_menu() -> str:
+    return "💎 <b>Продление подписки</b>\n\nВыберите способ оплаты:"
+
+
 def format_subscription_menu() -> str:
     return "⭐ Способ оплаты: Telegram Stars\n\nВыберите тариф:"
 
@@ -483,14 +565,109 @@ def format_subscription_required() -> str:
         "⏳ <b>Подписка не активна</b>\n\n"
         "Уведомления об удалённых и изменённых сообщениях и пересылка исчезающих медиа "
         "доступны по подписке.\n\n"
-        "Нажмите «💎 Подписка», чтобы выбрать тариф."
+        "Нажмите «💎 Продлить подписку», чтобы выбрать способ оплаты и тариф."
     )
+
+
+def format_free_days(referral_link: str | None = None) -> str:
+    text = (
+        "🔥 <b>Бесплатные дни</b>\n\n"
+        "👥 Пригласите друга: +1 день за каждого, кто впервые запустит бота "
+        "по вашей ссылке."
+    )
+    if referral_link:
+        text += f"\n\n🔗 Ваша ссылка:\n<code>{html.escape(referral_link)}</code>"
+    return text
+
+
+def format_media_info() -> str:
+    return (
+        "♾ <b>Исчезающие медиа</b>\n\n"
+        "Чтобы сохранить исчезающее фото или видео — ответьте на него любым "
+        "сообщением, бот пришлёт файл в личные сообщения.\n\n"
+        "⚠️ <b>Отвечайте до того, как откроете фото или видео.</b> "
+        "После просмотра оно исчезает, и бот уже не сможет прислать вам его."
+    )
+
+
+def format_support(owner_id: int) -> str:
+    return (
+        "🆘 <b>Поддержка</b>\n\n"
+        "Если у вас вопрос по работе бота или оплате — напишите владельцу бота: "
+        f"<a href=\"tg://user?id={owner_id}\">открыть чат</a> "
+        f"(ID <code>{owner_id}</code>).\n\n"
+        "⚠️ Поддержка Telegram не помогает с платежами внутри бота."
+    )
+
+
+def format_terms() -> str:
+    return (
+        "📜 <b>Условия использования</b>\n\n"
+        "Бот сохраняет сообщения Telegram Business в базе, чтобы присылать владельцу "
+        "уведомления об удалённых и изменённых сообщениях и исчезающих медиа.\n\n"
+        "Подписка — цифровая услуга. Оплата проходит в Telegram Stars. "
+        "Возврат средств — по запросу через поддержку; возврат выполняется в Stars.\n\n"
+        "Продолжая пользоваться ботом, вы соглашаетесь с этими условиями."
+    )
+
+
+def format_profile(
+    user_id: int,
+    subscription_status: str,
+    *,
+    saved_messages: int,
+    saved_media: int,
+) -> str:
+    return (
+        "👤 <b>Личный кабинет</b>\n\n"
+        f"Учетный номер: <code>{user_id}</code>\n"
+        f"Подписка: {subscription_status}\n\n"
+        "📊 <b>Статистика:</b>\n"
+        f"Спасенных сообщений: {saved_messages}\n"
+        f"Сохраненных медиа: {saved_media}"
+    )
+
+
+def format_profile_promo_prompt() -> str:
+    return (
+        "🎟 <b>Промокод</b>\n\n"
+        "Отправьте промокод одним сообщением.\n"
+        "Для отмены: /cancel"
+    )
+
+
+def format_profile_wipe_confirm() -> str:
+    return (
+        "🗑 <b>Удалить переписки</b>\n\n"
+        "Будут удалены все сохранённые сообщения и медиа в ваших чатах. "
+        "Подписка останется активной.\n\n"
+        "Вы уверены?"
+    )
+
+
+def format_profile_wipe_done(count: int) -> str:
+    return f"✅ <b>Переписки удалены</b>\n\nУдалено сообщений: {count}."
 
 
 def build_main_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="💎 Подписка", callback_data="sub:menu")]
+            [InlineKeyboardButton(text="💎 Продлить подписку", callback_data="sub:menu")],
+            [InlineKeyboardButton(text="🔥 Бесплатные дни", callback_data="free:menu")],
+            [
+                InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile:menu"),
+                InlineKeyboardButton(text="🆘 Поддержка", callback_data="support:menu"),
+            ],
+            [InlineKeyboardButton(text="♾ Исчезающие медиа", callback_data="media:info")],
+        ]
+    )
+
+
+def build_payment_method_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="⭐ Telegram Stars", callback_data="sub:stars")],
+            [InlineKeyboardButton(text="↩ Назад", callback_data="menu:main")],
         ]
     )
 
@@ -500,7 +677,62 @@ def build_subscription_keyboard() -> InlineKeyboardMarkup:
         [InlineKeyboardButton(text=plan.button_text, callback_data=f"sub:buy:{plan.id}")]
         for plan in SUBSCRIPTION_PLANS.values()
     ]
-    rows.append([InlineKeyboardButton(text="↩ Назад", callback_data="sub:back")])
+    rows.append([InlineKeyboardButton(text="↩ Назад", callback_data="sub:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def build_back_keyboard(callback_data: str = "menu:main") -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="↩ Назад", callback_data=callback_data)]]
+    )
+
+
+def build_profile_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📨 Использовать промокод", callback_data="profile:promo")],
+            [InlineKeyboardButton(text="🗑 Удалить переписки", callback_data="profile:wipe")],
+            [InlineKeyboardButton(text="↩ Назад", callback_data="menu:main")],
+        ]
+    )
+
+
+def build_profile_wipe_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="✅ Да, удалить", callback_data="profile:wipe_confirm")],
+            [InlineKeyboardButton(text="↩ Назад", callback_data="profile:menu")],
+        ]
+    )
+
+
+def build_referral_link(bot_username: str | None, user_id: int) -> str | None:
+    username = (bot_username or "").strip().lstrip("@")
+    if not username:
+        return None
+    return f"https://t.me/{username}?start=ref_{user_id}"
+
+
+def build_referral_share_url(referral_link: str) -> str:
+    share_text = "Попробуй бота для защиты переписок!"
+    return (
+        "https://t.me/share/url?"
+        f"url={quote(referral_link, safe='')}&text={quote(share_text, safe='')}"
+    )
+
+
+def build_free_days_keyboard(referral_link: str | None) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    if referral_link:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👥 Пригласить друга",
+                    url=build_referral_share_url(referral_link),
+                )
+            ]
+        )
+    rows.append([InlineKeyboardButton(text="↩ Назад", callback_data="menu:main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -528,6 +760,10 @@ def parse_telegram_user_id(raw: str | None) -> int | None:
     if not 1 <= user_id <= 2**63 - 1:
         return None
     return user_id
+
+
+def normalize_promo_code(raw: str | None) -> str:
+    return (raw or "").strip().upper()
 
 
 def format_admin_grant_menu(user_id: int, subscription_line: str | None = None) -> str:
@@ -616,7 +852,30 @@ CREATE TABLE IF NOT EXISTS payments (
     stars INTEGER NOT NULL,
     days INTEGER NOT NULL,
     paid_until INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    refunded_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS users (
+    user_id INTEGER PRIMARY KEY,
+    first_seen_at INTEGER NOT NULL,
+    referrer_id INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS promo_codes (
+    code TEXT PRIMARY KEY,
+    days INTEGER NOT NULL DEFAULT 0,
+    lifetime INTEGER NOT NULL DEFAULT 0,
+    max_uses INTEGER NOT NULL DEFAULT 0,
+    uses INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS promo_redemptions (
+    code TEXT NOT NULL,
+    user_id INTEGER NOT NULL,
+    redeemed_at INTEGER NOT NULL,
+    PRIMARY KEY (code, user_id)
 );
 """
 
@@ -661,6 +920,14 @@ class Database:
         if "lifetime" not in columns:
             await self._conn.execute(
                 "ALTER TABLE subscriptions ADD COLUMN lifetime INTEGER NOT NULL DEFAULT 0"
+            )
+
+        cursor = await self._conn.execute("PRAGMA table_info(payments)")
+        payment_columns = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        if "refunded_at" not in payment_columns:
+            await self._conn.execute(
+                "ALTER TABLE payments ADD COLUMN refunded_at INTEGER"
             )
 
     async def close(self) -> None:
@@ -737,6 +1004,72 @@ class Database:
         rows = await cursor.fetchall()
         await cursor.close()
         return [str(row[0]) for row in rows]
+
+    async def register_user(
+        self,
+        user_id: int,
+        referrer_id: int | None = None,
+        now: int | None = None,
+    ) -> bool:
+        """Remember the first /start of a user; return ``True`` if newly seen."""
+        timestamp = int(time.time()) if now is None else now
+        cursor = await self.conn.execute(
+            """
+            INSERT OR IGNORE INTO users (user_id, first_seen_at, referrer_id)
+            VALUES (?, ?, ?)
+            """,
+            (user_id, timestamp, referrer_id),
+        )
+        inserted = cursor.rowcount > 0
+        await cursor.close()
+        await self.conn.commit()
+        return inserted
+
+    async def get_owner_stats(self, user_id: int) -> dict[str, int]:
+        """Return saved/deleted statistics for all connections of an owner."""
+        connection_ids = await self.get_owner_connection_ids(user_id)
+        if not connection_ids:
+            return {"saved_messages": 0, "saved_media": 0}
+        placeholders = ",".join("?" for _ in connection_ids)
+        cursor = await self.conn.execute(
+            f"""
+            SELECT
+                COALESCE(SUM(
+                    CASE
+                        WHEN is_deleted = 1 AND (sender_id IS NULL OR sender_id != ?)
+                        THEN 1 ELSE 0
+                    END
+                ), 0) AS saved_messages,
+                COALESCE(SUM(
+                    CASE WHEN msg_type != ? THEN 1 ELSE 0 END
+                ), 0) AS saved_media
+            FROM messages
+            WHERE business_connection_id IN ({placeholders})
+            """,
+            (user_id, TEXT_TYPE, *connection_ids),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return {
+            "saved_messages": int(row["saved_messages"]) if row is not None else 0,
+            "saved_media": int(row["saved_media"]) if row is not None else 0,
+        }
+
+    async def delete_owner_messages(self, user_id: int) -> int:
+        """Delete all saved messages/media of an owner's connections."""
+        connection_ids = await self.get_owner_connection_ids(user_id)
+        if not connection_ids:
+            return 0
+        placeholders = ",".join("?" for _ in connection_ids)
+        async with self._delete_lock:
+            cursor = await self.conn.execute(
+                f"DELETE FROM messages WHERE business_connection_id IN ({placeholders})",
+                tuple(connection_ids),
+            )
+            deleted = int(cursor.rowcount or 0)
+            await cursor.close()
+            await self.conn.commit()
+        return deleted
 
     async def claim_deleted(
         self,
@@ -942,6 +1275,133 @@ class Database:
             await self.conn.commit()
             return paid_until, bool(lifetime)
 
+    async def create_promo_code(
+        self,
+        *,
+        code: str,
+        days: int = 0,
+        lifetime: bool = False,
+        max_uses: int = 0,
+        now: int | None = None,
+    ) -> None:
+        """Create or replace a promo code. ``max_uses=0`` means unlimited."""
+        timestamp = int(time.time()) if now is None else now
+        normalized = normalize_promo_code(code)
+        await self.conn.execute(
+            "DELETE FROM promo_redemptions WHERE code = ?", (normalized,)
+        )
+        await self.conn.execute(
+            """
+            INSERT INTO promo_codes (code, days, lifetime, max_uses, uses, created_at)
+            VALUES (?, ?, ?, ?, 0, ?)
+            ON CONFLICT(code) DO UPDATE SET
+                days = excluded.days,
+                lifetime = excluded.lifetime,
+                max_uses = excluded.max_uses,
+                uses = 0,
+                created_at = excluded.created_at
+            """,
+            (normalized, int(days), int(lifetime), int(max_uses), timestamp),
+        )
+        await self.conn.commit()
+
+    async def redeem_promo_code(
+        self,
+        code: str,
+        user_id: int,
+        now: int | None = None,
+    ) -> tuple[str, int, bool, int]:
+        """Redeem a promo code and credit its bonus days.
+
+        Returns ``(status, paid_until, lifetime, bonus_days)`` where status is
+        ``ok``, ``not_found``, ``already`` or ``exhausted``.
+        """
+        timestamp = int(time.time()) if now is None else now
+        normalized = normalize_promo_code(code)
+        async with self._subscription_lock:
+            cursor = await self.conn.execute(
+                "SELECT * FROM promo_codes WHERE code = ?", (normalized,)
+            )
+            promo = await cursor.fetchone()
+            await cursor.close()
+            if promo is None:
+                return ("not_found", 0, False, 0)
+
+            cursor = await self.conn.execute(
+                "SELECT 1 FROM promo_redemptions WHERE code = ? AND user_id = ?",
+                (normalized, user_id),
+            )
+            already = await cursor.fetchone()
+            await cursor.close()
+            if already is not None:
+                return ("already", 0, False, 0)
+
+            max_uses = int(promo["max_uses"])
+            uses = int(promo["uses"])
+            if max_uses > 0 and uses >= max_uses:
+                return ("exhausted", 0, False, 0)
+
+            promo_lifetime = bool(promo["lifetime"])
+            promo_days = int(promo["days"])
+            cursor = await self.conn.execute(
+                "SELECT paid_until, lifetime FROM subscriptions WHERE user_id = ?",
+                (user_id,),
+            )
+            row = await cursor.fetchone()
+            await cursor.close()
+            current_until = int(row["paid_until"]) if row is not None else 0
+            was_lifetime = bool(row["lifetime"]) if row is not None else False
+
+            if promo_lifetime or was_lifetime:
+                lifetime = 1
+                paid_until = 0
+            else:
+                lifetime = 0
+                paid_until = max(timestamp, current_until) + promo_days * 86400
+
+            await self.conn.execute(
+                """
+                INSERT INTO promo_redemptions (code, user_id, redeemed_at)
+                VALUES (?, ?, ?)
+                """,
+                (normalized, user_id, timestamp),
+            )
+            await self.conn.execute(
+                "UPDATE promo_codes SET uses = uses + 1 WHERE code = ?",
+                (normalized,),
+            )
+            await self.conn.execute(
+                """
+                INSERT INTO subscriptions (user_id, paid_until, lifetime, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    paid_until = excluded.paid_until,
+                    lifetime = MAX(subscriptions.lifetime, excluded.lifetime),
+                    updated_at = excluded.updated_at
+                """,
+                (user_id, paid_until, lifetime, timestamp),
+            )
+            await self.conn.commit()
+            return ("ok", paid_until, bool(lifetime), promo_days)
+
+    async def get_payment(self, charge_id: str) -> dict[str, Any] | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM payments WHERE charge_id = ?", (charge_id,)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return dict(row) if row is not None else None
+
+    async def mark_payment_refunded(
+        self, charge_id: str, now: int | None = None
+    ) -> None:
+        timestamp = int(time.time()) if now is None else now
+        await self.conn.execute(
+            "UPDATE payments SET refunded_at = ? WHERE charge_id = ?",
+            (timestamp, charge_id),
+        )
+        await self.conn.commit()
+
 
 # ---------------------------------------------------------------------------
 # Bot handlers
@@ -956,27 +1416,46 @@ class BusinessLogger:
         bot: Bot,
         db: Database,
         owner_id: int,
+        bot_username: str = "",
     ) -> None:
         self.bot = bot
         self.db = db
         # OWNER_ID from .env is the primary owner and the fallback for updates
         # where the business connection cannot be resolved.
         self.owner_id = owner_id
+        # Used for referral links in the "Бесплатные дни" section.
+        self.bot_username = (bot_username or "").strip().lstrip("@")
         # connection_id -> (owner user id, owner DM chat id)
         self._owner_cache: dict[str, tuple[int, int]] = {}
         # user_id -> timestamp of the last "subscription required" notice
         self._expired_notified_at: dict[int, int] = {}
         # Admin ID waiting for a user ID after /grant without arguments.
         self._awaiting_grant_for: int | None = None
+        # Users who pressed "Использовать промокод" and should send the code next.
+        self._awaiting_promo_for: set[int] = set()
         self.router = Router(name="business_logger")
         self.router.message.register(self.handle_successful_payment, F.successful_payment)
         self.router.message.register(self.handle_start, CommandStart())
         self.router.message.register(self.handle_grant_command, Command("grant", "admin"))
+        self.router.message.register(
+            self.handle_paysupport_command, Command("paysupport", "support")
+        )
+        self.router.message.register(self.handle_terms_command, Command("terms"))
+        self.router.message.register(self.handle_refund_command, Command("refund"))
+        self.router.message.register(self.handle_promo_command, Command("promo"))
         self.router.message.register(self.handle_cancel_command, Command("cancel"))
         self.router.message.register(self.handle_admin_grant_user_id, F.text)
         self.router.pre_checkout_query.register(self.handle_pre_checkout_query)
         self.router.callback_query.register(
             self.handle_callback_query, F.data.startswith("sub:")
+        )
+        self.router.callback_query.register(
+            self.handle_menu_callback,
+            F.data.startswith("menu:")
+            | F.data.startswith("free:")
+            | F.data.startswith("profile:")
+            | F.data.startswith("support:")
+            | F.data.startswith("media:"),
         )
         self.router.callback_query.register(
             self.handle_admin_callback, F.data.startswith("adm:")
@@ -1041,6 +1520,31 @@ class BusinessLogger:
             owner_id=self.owner_id,
             lifetime=lifetime,
         )
+
+    async def _main_menu_status(self, user_id: int) -> str:
+        row = await self.db.get_subscription(user_id)
+        paid_until = int(row["paid_until"]) if row is not None else 0
+        lifetime = bool(row["lifetime"]) if row is not None else False
+        return format_main_menu_status(
+            user_id,
+            paid_until,
+            owner_id=self.owner_id,
+            lifetime=lifetime,
+        )
+
+    async def _profile_status(self, user_id: int) -> str:
+        row = await self.db.get_subscription(user_id)
+        paid_until = int(row["paid_until"]) if row is not None else 0
+        lifetime = bool(row["lifetime"]) if row is not None else False
+        return format_profile_status(
+            user_id,
+            paid_until,
+            owner_id=self.owner_id,
+            lifetime=lifetime,
+        )
+
+    def _referral_link(self, user_id: int) -> str | None:
+        return build_referral_link(self.bot_username, user_id)
 
     async def _has_access(self, user_id: int) -> bool:
         """OWNER_ID is the admin and always has access; others need a paid plan."""
@@ -1278,13 +1782,61 @@ class BusinessLogger:
     # ----- handlers --------------------------------------------------------
 
     async def handle_start(self, message: Message) -> None:
-        """/start in the bot DM: send the onboarding message and subscription status."""
+        """/start in the bot DM: show the main menu and handle referral links."""
         if message.from_user is None:
             return
         user_id = message.from_user.id
+        self._reset_awaiting_state(user_id)
+        parts = (message.text or "").split(maxsplit=1)
+        payload = parts[1].strip() if len(parts) > 1 else ""
+        referrer_id: int | None = None
+        if payload.startswith("ref_"):
+            referrer_id = parse_telegram_user_id(payload[4:])
+            if referrer_id == user_id:
+                referrer_id = None
+        is_new = await self.db.register_user(user_id, referrer_id=referrer_id)
+        if is_new and referrer_id is not None:
+            await self._apply_referral_bonus(referrer_id, message.from_user)
         await self._send_text(
-            format_welcome(await self._subscription_line(user_id)),
+            format_main_menu(await self._main_menu_status(user_id)),
             chat_id=user_id,
+            reply_markup=build_main_keyboard(),
+        )
+
+    async def _apply_referral_bonus(self, referrer_id: int, invited_user: Any) -> None:
+        """Credit +1 day to a referrer when a new user starts via their link."""
+        paid_until, lifetime = await self.db.grant_subscription(
+            user_id=referrer_id,
+            plan_id="referral",
+            days=REFERRAL_BONUS_DAYS,
+        )
+        self._expired_notified_at.pop(referrer_id, None)
+        status_line = format_subscription_line(
+            referrer_id,
+            paid_until,
+            owner_id=self.owner_id,
+            lifetime=lifetime,
+        )
+        invited_id = getattr(invited_user, "id", None)
+        name = html.escape(
+            getattr(invited_user, "full_name", "") or str(invited_id or "Друг")
+        )
+        logger.info(
+            "Реферальный бонус: referrer=%s invited=%s days=%s lifetime=%s",
+            referrer_id,
+            invited_id,
+            REFERRAL_BONUS_DAYS,
+            lifetime,
+        )
+        if lifetime:
+            bonus_line = "У вас уже бессрочная подписка — доступ сохраняется навсегда."
+        else:
+            bonus_line = f"Вам начислен бонус: <b>+{REFERRAL_BONUS_DAYS} день</b> подписки."
+        await self._send_text(
+            "🎁 <b>Новый друг по вашей ссылке!</b>\n\n"
+            f"👤 {name} запустил бота.\n"
+            f"{bonus_line}\n{status_line}",
+            chat_id=referrer_id,
             reply_markup=build_main_keyboard(),
         )
 
@@ -1300,6 +1852,7 @@ class BusinessLogger:
         """/grant [user_id] — let the admin grant a subscription by Telegram ID."""
         if message.from_user is None or message.from_user.id != self.owner_id:
             return
+        self._awaiting_promo_for.discard(self.owner_id)
         parts = (message.text or "").split(maxsplit=1)
         raw_id = parts[1].strip() if len(parts) > 1 else ""
         if not raw_id:
@@ -1325,29 +1878,245 @@ class BusinessLogger:
         await self._send_admin_grant_menu(target_id, chat_id=self.owner_id)
 
     async def handle_admin_grant_user_id(self, message: Message) -> None:
-        """Receive the user ID typed by the admin after /grant."""
+        """Handle plain text input: admin's target ID or a promo code."""
+        if message.from_user is None:
+            return
+        user_id = message.from_user.id
+        if user_id == self.owner_id and self._awaiting_grant_for == self.owner_id:
+            target_id = parse_telegram_user_id(message.text)
+            if target_id is None:
+                await self._send_text(
+                    "❌ Некорректный ID. Отправьте положительное число цифрами, "
+                    "например <code>123456789</code>.\n\nДля отмены: /cancel",
+                    chat_id=self.owner_id,
+                )
+                return
+            self._awaiting_grant_for = None
+            await self._send_admin_grant_menu(target_id, chat_id=self.owner_id)
+            return
+        if user_id in self._awaiting_promo_for:
+            await self._redeem_promo_code(user_id, message.text)
+
+    async def _redeem_promo_code(self, user_id: int, raw_code: str | None) -> None:
+        self._awaiting_promo_for.discard(user_id)
+        code = normalize_promo_code(raw_code)
+        status, paid_until, lifetime, days = await self.db.redeem_promo_code(
+            code, user_id
+        )
+        if status == "ok":
+            self._expired_notified_at.pop(user_id, None)
+            status_line = format_subscription_line(
+                user_id,
+                paid_until,
+                owner_id=self.owner_id,
+                lifetime=lifetime,
+            )
+            bonus = "Навсегда" if lifetime else f"+{days} дн."
+            logger.info(
+                "Промокод %s активирован: user=%s days=%s lifetime=%s",
+                code,
+                user_id,
+                days,
+                lifetime,
+            )
+            await self._send_text(
+                "🎟 <b>Промокод активирован!</b>\n\n"
+                f"Бонус: <b>{bonus}</b>\n"
+                f"{status_line}",
+                chat_id=user_id,
+                reply_markup=build_main_keyboard(),
+            )
+            return
+        if status == "already":
+            text = "Этот промокод уже использован вами."
+        elif status == "exhausted":
+            text = "Лимит активаций этого промокода исчерпан."
+        else:
+            text = "Промокод не найден."
+        await self._send_text(
+            text,
+            chat_id=user_id,
+            reply_markup=build_main_keyboard(),
+        )
+
+    async def handle_cancel_command(self, message: Message) -> None:
+        if message.from_user is None:
+            return
+        user_id = message.from_user.id
+        cancelled_grant = False
+        if user_id == self.owner_id and self._awaiting_grant_for == self.owner_id:
+            self._awaiting_grant_for = None
+            cancelled_grant = True
+        cancelled_promo = user_id in self._awaiting_promo_for
+        self._awaiting_promo_for.discard(user_id)
+        if cancelled_grant:
+            await self._send_text("❌ Выдача подписки отменена.", chat_id=user_id)
+        elif cancelled_promo:
+            await self._send_text("❌ Ввод промокода отменён.", chat_id=user_id)
+
+    async def handle_paysupport_command(self, message: Message) -> None:
+        if message.from_user is None:
+            return
+        self._reset_awaiting_state(message.from_user.id)
+        await self._send_text(
+            format_support(self.owner_id),
+            chat_id=message.from_user.id,
+            reply_markup=build_back_keyboard("menu:main"),
+        )
+
+    async def handle_terms_command(self, message: Message) -> None:
+        if message.from_user is None:
+            return
+        self._reset_awaiting_state(message.from_user.id)
+        await self._send_text(
+            format_terms(),
+            chat_id=message.from_user.id,
+            reply_markup=build_back_keyboard("menu:main"),
+        )
+
+    def _reset_awaiting_state(self, user_id: int) -> None:
+        self._awaiting_promo_for.discard(user_id)
+        if user_id == self.owner_id:
+            self._awaiting_grant_for = None
+
+    async def handle_refund_command(self, message: Message) -> None:
+        """/refund <charge_id> — admin refunds a Stars payment via Telegram."""
         if message.from_user is None or message.from_user.id != self.owner_id:
             return
-        if self._awaiting_grant_for != self.owner_id:
-            return
-        target_id = parse_telegram_user_id(message.text)
-        if target_id is None:
+        self._reset_awaiting_state(self.owner_id)
+        parts = (message.text or "").split(maxsplit=1)
+        charge_id = parts[1].strip() if len(parts) > 1 else ""
+        if not charge_id:
             await self._send_text(
-                "❌ Некорректный ID. Отправьте положительное число цифрами, "
-                "например <code>123456789</code>.\n\nДля отмены: /cancel",
+                "💫 <b>Возврат Stars</b>\n\n"
+                "Использование: <code>/refund CHARGE_ID</code>",
                 chat_id=self.owner_id,
             )
             return
-        self._awaiting_grant_for = None
-        await self._send_admin_grant_menu(target_id, chat_id=self.owner_id)
+        payment = await self.db.get_payment(charge_id)
+        if payment is None:
+            await self._send_text(
+                "❌ Платёж с таким charge_id не найден.",
+                chat_id=self.owner_id,
+            )
+            return
+        if payment.get("refunded_at"):
+            await self._send_text(
+                "ℹ️ Этот платёж уже возвращён.",
+                chat_id=self.owner_id,
+            )
+            return
+        try:
+            refunded = await self.bot.refund_star_payment(
+                user_id=int(payment["user_id"]),
+                telegram_payment_charge_id=charge_id,
+            )
+        except Exception:
+            logger.exception("Не удалось вернуть платёж %s", charge_id)
+            await self._send_text(
+                "❌ Telegram не принял возврат. Подробности в логах.",
+                chat_id=self.owner_id,
+            )
+            return
+        if not refunded:
+            await self._send_text(
+                "❌ Telegram не подтвердил возврат.",
+                chat_id=self.owner_id,
+            )
+            return
+        await self.db.mark_payment_refunded(charge_id)
+        buyer_id = int(payment["user_id"])
+        stars = int(payment["stars"])
+        logger.info(
+            "Возврат Stars: charge=%s user=%s stars=%s",
+            charge_id,
+            buyer_id,
+            stars,
+        )
+        await self._send_text(
+            "✅ <b>Возврат выполнен</b>\n\n"
+            f"Платёж: <code>{html.escape(charge_id)}</code>\n"
+            f"👤 Пользователь: <code>{buyer_id}</code>\n"
+            f"⭐ Сумма: {stars} Stars\n\n"
+            "Подписка автоматически не отменяется — при необходимости измените её вручную.",
+            chat_id=self.owner_id,
+        )
+        await self._send_text(
+            "💫 <b>Возврат Stars выполнен</b>\n\n"
+            f"Платёж <code>{html.escape(charge_id)}</code> возвращён: {stars} ⭐",
+            chat_id=buyer_id,
+        )
 
-    async def handle_cancel_command(self, message: Message) -> None:
+    async def handle_promo_command(self, message: Message) -> None:
+        """/promo CODE DAYS|forever [USES] — admin creates a promo code."""
         if message.from_user is None or message.from_user.id != self.owner_id:
             return
-        if self._awaiting_grant_for is None:
+        self._reset_awaiting_state(self.owner_id)
+        parts = (message.text or "").split()
+        if len(parts) < 3:
+            await self._send_text(
+                "🎟 <b>Промокоды</b>\n\n"
+                "Создать промокод:\n"
+                "<code>/promo КОД СРОК [ЛИМИТ]</code>\n\n"
+                "Примеры:\n"
+                "<code>/promo SAFE7 7</code> — 7 дней, без лимита\n"
+                "<code>/promo SAFE30 30 10</code> — 30 дней, 10 активаций\n"
+                "<code>/promo FOREVER forever 1</code> — навсегда, 1 активация",
+                chat_id=self.owner_id,
+            )
             return
-        self._awaiting_grant_for = None
-        await self._send_text("❌ Выдача подписки отменена.", chat_id=self.owner_id)
+        code = normalize_promo_code(parts[1])
+        if (
+            not code
+            or len(code) > 32
+            or not all(ch.isalnum() or ch in "_-" for ch in code)
+        ):
+            await self._send_text(
+                "❌ Код должен состоять из 1–32 букв, цифр, _ или -.",
+                chat_id=self.owner_id,
+            )
+            return
+        term = parts[2].lower()
+        lifetime = term in {"forever", "навсегда", "inf", "∞"}
+        days = 0
+        if not lifetime:
+            days_raw = term[:-1] if term.endswith("d") else term
+            if not days_raw.isdigit() or int(days_raw) <= 0:
+                await self._send_text(
+                    "❌ Срок: число дней (например 7) или forever.",
+                    chat_id=self.owner_id,
+                )
+                return
+            days = int(days_raw)
+            if days > 3650:
+                await self._send_text(
+                    "❌ Слишком большой срок (максимум 3650 дней).",
+                    chat_id=self.owner_id,
+                )
+                return
+        max_uses = 0
+        if len(parts) >= 4:
+            if not parts[3].isdigit():
+                await self._send_text(
+                    "❌ Лимит активаций: целое число (0 — без лимита).",
+                    chat_id=self.owner_id,
+                )
+                return
+            max_uses = int(parts[3])
+        await self.db.create_promo_code(
+            code=code,
+            days=days,
+            lifetime=lifetime,
+            max_uses=max_uses,
+        )
+        term_title = "Навсегда" if lifetime else f"{days} дн."
+        limit_title = "без ограничений" if max_uses == 0 else str(max_uses)
+        await self._send_text(
+            f"✅ Промокод <code>{html.escape(code)}</code> создан.\n"
+            f"Срок: <b>{term_title}</b>\n"
+            f"Лимит активаций: <b>{limit_title}</b>",
+            chat_id=self.owner_id,
+        )
 
     async def _edit_or_send(
         self,
@@ -1386,6 +2155,15 @@ class BusinessLogger:
             await callback.answer()
             await self._edit_or_send(
                 callback,
+                format_payment_method_menu(),
+                build_payment_method_keyboard(),
+            )
+            return
+
+        if data == "sub:stars":
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
                 format_subscription_menu(),
                 build_subscription_keyboard(),
             )
@@ -1393,9 +2171,10 @@ class BusinessLogger:
 
         if data == "sub:back":
             await callback.answer()
+            self._awaiting_promo_for.discard(user_id)
             await self._edit_or_send(
                 callback,
-                format_welcome(await self._subscription_line(user_id)),
+                format_main_menu(await self._main_menu_status(user_id)),
                 build_main_keyboard(),
             )
             return
@@ -1411,6 +2190,102 @@ class BusinessLogger:
 
         await callback.answer()
 
+    async def handle_menu_callback(self, callback: CallbackQuery) -> None:
+        """Handle main menu buttons, free days, profile, support and media info."""
+        data = callback.data or ""
+        user_id = callback.from_user.id
+
+        if data == "menu:main":
+            self._awaiting_promo_for.discard(user_id)
+            if user_id == self.owner_id:
+                self._awaiting_grant_for = None
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_main_menu(await self._main_menu_status(user_id)),
+                build_main_keyboard(),
+            )
+            return
+
+        if data == "free:menu":
+            await callback.answer()
+            referral_link = self._referral_link(user_id)
+            await self._edit_or_send(
+                callback,
+                format_free_days(referral_link),
+                build_free_days_keyboard(referral_link),
+            )
+            return
+
+        if data == "profile:menu":
+            self._awaiting_promo_for.discard(user_id)
+            if user_id == self.owner_id:
+                self._awaiting_grant_for = None
+            await callback.answer()
+            stats = await self.db.get_owner_stats(user_id)
+            await self._edit_or_send(
+                callback,
+                format_profile(
+                    user_id,
+                    await self._profile_status(user_id),
+                    saved_messages=stats["saved_messages"],
+                    saved_media=stats["saved_media"],
+                ),
+                build_profile_keyboard(),
+            )
+            return
+
+        if data == "profile:promo":
+            self._awaiting_promo_for.add(user_id)
+            if user_id == self.owner_id:
+                self._awaiting_grant_for = None
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_profile_promo_prompt(),
+                build_back_keyboard("profile:menu"),
+            )
+            return
+
+        if data == "profile:wipe":
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_profile_wipe_confirm(),
+                build_profile_wipe_keyboard(),
+            )
+            return
+
+        if data == "profile:wipe_confirm":
+            await callback.answer()
+            deleted = await self.db.delete_owner_messages(user_id)
+            await self._edit_or_send(
+                callback,
+                format_profile_wipe_done(deleted),
+                build_back_keyboard("profile:menu"),
+            )
+            return
+
+        if data == "support:menu":
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_support(self.owner_id),
+                build_back_keyboard("menu:main"),
+            )
+            return
+
+        if data == "media:info":
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_media_info(),
+                build_back_keyboard("menu:main"),
+            )
+            return
+
+        await callback.answer()
+
     async def handle_admin_callback(self, callback: CallbackQuery) -> None:
         """Admin-only buttons for granting a subscription by user ID."""
         data = callback.data or ""
@@ -1420,6 +2295,7 @@ class BusinessLogger:
 
         if data == "adm:cancel":
             self._awaiting_grant_for = None
+            self._awaiting_promo_for.discard(self.owner_id)
             await callback.answer()
             await self._edit_or_send(
                 callback,
@@ -1964,15 +2840,16 @@ async def main() -> None:
                 SELF_PING_INTERVAL,
             )
 
+        me = await bot.get_me()
         service = BusinessLogger(
             bot=bot,
             db=db,
             owner_id=settings.owner_id,
+            bot_username=me.username or "",
         )
         dispatcher = Dispatcher()
         dispatcher.include_router(service.router)
 
-        me = await bot.get_me()
         logger.info(
             "Бот @%s (id=%s) запущен; OWNER_ID=%s; БД=%s",
             me.username or "?",
