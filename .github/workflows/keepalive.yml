@@ -1,0 +1,18 @@
+name: Keep Render awake
+
+on:
+  schedule:
+    # GitHub Actions cron uses UTC and may start a few minutes late.
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Ping bot health endpoint
+        run: curl -fsS --max-time 30 https://telegram-business-bot-8aey.onrender.com/ > /dev/null
