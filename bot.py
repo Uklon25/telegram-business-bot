@@ -1,0 +1,1240 @@
+"""Telegram Business bot: logs private chats to SQLite and notifies the owner.
+
+Updates handled:
+- business_connection
+- business_message
+- edited_business_message
+- deleted_business_messages
+
+Run locally:  python bot.py
+Health check: GET http://0.0.0.0:${PORT:-8080}/  -> 200 OK
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import logging
+import os
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Sequence
+
+import aiosqlite
+from aiohttp import web
+from aiogram import Bot, Dispatcher, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import CommandStart
+from aiogram.types import (
+    BufferedInputFile,
+    BusinessConnection,
+    BusinessMessagesDeleted,
+    ErrorEvent,
+    InputFile,
+    Message,
+)
+from aiogram.utils.token import TokenValidationError
+from dotenv import load_dotenv
+
+logger = logging.getLogger("business_logger")
+
+# Update types requested from Telegram getUpdates.
+ALLOWED_UPDATES = [
+    "message",
+    "business_connection",
+    "business_message",
+    "edited_business_message",
+    "deleted_business_messages",
+]
+
+TEXT_TYPE = "text"
+OTHER_TYPE = "other"
+
+MEDIA_LABELS = {
+    "photo": "Фото",
+    "video": "Видео",
+    "voice": "ГС (голосовое)",
+    "video_note": "Кружочек",
+    "sticker": "Стикер",
+    "document": "Документ",
+    "animation": "GIF",
+}
+MEDIA_TYPES = frozenset(MEDIA_LABELS)
+
+# Types that are forwarded to the owner's DM when the owner replies to them.
+# (Bot API has no "disappearing" flag, so any owner reply to these types triggers it.)
+REPLY_FORWARD_TYPES = frozenset({"photo", "video", "voice", "video_note"})
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class Settings:
+    bot_token: str
+    owner_id: int
+    port: int
+    db_path: str
+    subscription_until: str = ""
+
+
+def load_settings() -> Settings:
+    """Read configuration from environment (and .env for local runs)."""
+    load_dotenv()
+
+    bot_token = (os.getenv("BOT_TOKEN") or "").strip()
+    owner_raw = (os.getenv("OWNER_ID") or "").strip()
+
+    if not bot_token:
+        raise ValueError("Не задан BOT_TOKEN. Укажите токен в .env или переменных окружения.")
+    if not owner_raw:
+        raise ValueError("Не задан OWNER_ID. Укажите числовой Telegram ID владельца.")
+    try:
+        owner_id = int(owner_raw)
+    except ValueError as exc:
+        raise ValueError("OWNER_ID должен быть целым числом.") from exc
+    if owner_id <= 0:
+        raise ValueError("OWNER_ID должен быть положительным числом.")
+
+    port_raw = (os.getenv("PORT", "8080") or "8080").strip()
+    try:
+        port = int(port_raw)
+    except ValueError as exc:
+        raise ValueError("PORT должен быть целым числом.") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("PORT должен быть в диапазоне 1..65535.")
+
+    db_path = (os.getenv("DB_PATH") or "messages.db").strip() or "messages.db"
+    subscription_until = (os.getenv("SUBSCRIPTION_UNTIL") or "").strip()
+
+    return Settings(
+        bot_token=bot_token,
+        owner_id=owner_id,
+        port=port,
+        db_path=db_path,
+        subscription_until=subscription_until,
+    )
+
+
+def configure_logging() -> None:
+    logging.basicConfig(
+        level=(os.getenv("LOG_LEVEL") or "INFO").upper(),
+        format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+    )
+    # aiogram logs every handled update at INFO; keep the log readable.
+    logging.getLogger("aiogram.event").setLevel(logging.WARNING)
+
+
+# ---------------------------------------------------------------------------
+# Message parsing / formatting helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass(slots=True)
+class ParsedMessage:
+    chat_id: int
+    message_id: int
+    sender_id: int
+    sender_name: str
+    msg_type: str
+    text: str
+    file_id: str | None
+    business_connection_id: str | None
+    is_owner: bool
+    reply_to_message_id: int | None
+    timestamp: int
+
+
+def extract_content(message: Message) -> tuple[str, str | None, str]:
+    """Return (msg_type, file_id, text_or_caption) for a Telegram message.
+
+    GIFs (``animation``) are checked before ``document`` because Telegram
+    fills both fields for an animation. For photos the largest size is used.
+    """
+    caption = message.caption if message.caption is not None else ""
+    text = message.text if message.text is not None else caption
+
+    if message.animation is not None:
+        return "animation", message.animation.file_id, text
+    if message.photo:
+        largest = max(
+            message.photo,
+            key=lambda size: ((size.width or 0) * (size.height or 0), size.file_size or 0),
+        )
+        return "photo", largest.file_id, text
+    if message.video is not None:
+        return "video", message.video.file_id, text
+    if message.video_note is not None:
+        return "video_note", message.video_note.file_id, text
+    if message.voice is not None:
+        return "voice", message.voice.file_id, text
+    if message.sticker is not None:
+        return "sticker", message.sticker.file_id, text
+    if message.document is not None:
+        return "document", message.document.file_id, text
+
+    if message.text is not None:
+        return TEXT_TYPE, None, message.text
+    if message.caption is not None:
+        return OTHER_TYPE, None, message.caption
+    return OTHER_TYPE, None, ""
+
+
+def extract_sender(message: Message, owner_id: int) -> tuple[int, str, bool]:
+    """Return (sender_id, sender_name, is_owner) for a business message."""
+    user = message.from_user
+    sender_chat = message.sender_chat
+
+    if user is not None:
+        sender_id = user.id
+        name = (user.full_name or "").strip()
+        if not name and user.username:
+            name = f"@{user.username}"
+        if not name:
+            name = str(sender_id)
+    elif sender_chat is not None:
+        sender_id = sender_chat.id
+        name = (
+            getattr(sender_chat, "title", None)
+            or getattr(sender_chat, "full_name", None)
+            or str(sender_id)
+        )
+    else:
+        sender_id = 0
+        name = "Неизвестно"
+
+    # sender_business_bot is present only on outgoing messages sent on behalf
+    # of the connected business account, so those always belong to the owner.
+    is_owner = (sender_id == owner_id) or (message.sender_business_bot is not None)
+    return sender_id, name, is_owner
+
+
+def parse_message(message: Message, owner_id: int) -> ParsedMessage:
+    msg_type, file_id, text = extract_content(message)
+    sender_id, sender_name, is_owner = extract_sender(message, owner_id)
+    reply = message.reply_to_message
+    return ParsedMessage(
+        chat_id=message.chat.id,
+        message_id=message.message_id,
+        sender_id=sender_id,
+        sender_name=sender_name,
+        msg_type=msg_type,
+        text=text,
+        file_id=file_id,
+        business_connection_id=message.business_connection_id,
+        is_owner=is_owner,
+        reply_to_message_id=reply.message_id if reply is not None else None,
+        timestamp=int(time.time()),
+    )
+
+
+def escape_clip(text: str | None, max_len: int) -> str:
+    """HTML-escape text and truncate it so the escaped result fits max_len."""
+    raw = text or ""
+    if max_len <= 0:
+        return ""
+
+    escaped = html.escape(raw, quote=False)
+    if len(escaped) <= max_len:
+        return escaped
+
+    ellipsis = "…"
+    budget = max_len - len(ellipsis)
+    parts: list[str] = []
+    used = 0
+    for char in raw:
+        piece = html.escape(char, quote=False)
+        if used + len(piece) > budget:
+            break
+        parts.append(piece)
+        used += len(piece)
+    return "".join(parts) + ellipsis
+
+
+def display_content(msg_type: str, text: str | None) -> str:
+    """Human-readable content for edit/delete notifications."""
+    content = text or ""
+    if msg_type == TEXT_TYPE:
+        return content if content.strip() else "(пустое сообщение)"
+
+    label = MEDIA_LABELS.get(msg_type)
+    if label:
+        return f"[{label}] {content}" if content.strip() else f"[{label}]"
+
+    return content if content.strip() else "[сообщение]"
+
+
+def deletion_content(row: dict[str, Any]) -> str:
+    msg_type = str(row.get("msg_type") or OTHER_TYPE)
+    text = row.get("text")
+    if msg_type == TEXT_TYPE:
+        return text if isinstance(text, str) and text.strip() else "(пустой текст)"
+    return display_content(msg_type, text if isinstance(text, str) else None)
+
+
+def format_edit_notification(new: ParsedMessage, old: dict[str, Any] | None) -> str:
+    if old is None:
+        old_content = "(сообщение не найдено в базе)"
+    else:
+        old_content = display_content(str(old.get("msg_type") or OTHER_TYPE), old.get("text"))
+
+    new_content = display_content(new.msg_type, new.text)
+    name = escape_clip(new.sender_name, 100)
+
+    return (
+        "✏️ <b>Сообщение изменено</b>\n"
+        f"👤 <b>{name}</b> · чат <code>{new.chat_id}</code>\n\n"
+        "<blockquote>"
+        f"Было: {escape_clip(old_content, 1600)}\n"
+        f"Стало: {escape_clip(new_content, 1600)}"
+        "</blockquote>"
+    )
+
+
+def build_deleted_text_messages(rows: Sequence[dict[str, Any]]) -> list[str]:
+    """Build one or more HTML notifications for deleted text-like messages.
+
+    Several deleted text messages are grouped into a single numbered list
+    (split only if the Telegram 4096-character limit is exceeded).
+    """
+    if not rows:
+        return []
+
+    chat_id = rows[0].get("chat_id")
+    name = escape_clip(str(rows[0].get("sender_name") or "Неизвестно"), 100)
+
+    if len(rows) == 1:
+        header = (
+            "🗑 <b>Удалено сообщение</b>\n"
+            f"👤 <b>{name}</b> · чат <code>{chat_id}</code>\n\n"
+        )
+        content = escape_clip(deletion_content(rows[0]), 3600)
+        return [header + "<blockquote>" + content + "</blockquote>"]
+
+    header = (
+        f"🗑 <b>Удалены сообщения: {len(rows)}</b>\n"
+        f"👤 <b>{name}</b> · чат <code>{chat_id}</code>\n\n"
+    )
+
+    body_limit = 3500  # header + <blockquote> tags + body must stay below 4096
+    chunks: list[list[str]] = []
+    current: list[str] = []
+    current_len = 0
+
+    for index, row in enumerate(rows, start=1):
+        content = escape_clip(deletion_content(row), 1200)
+        item = f"{index}. {content}"
+        addition = len(item) + (1 if current else 0)  # +1 for the newline
+        if current and current_len + addition > body_limit:
+            chunks.append(current)
+            current = []
+            current_len = 0
+            addition = len(item)
+        current.append(item)
+        current_len += addition
+
+    if current:
+        chunks.append(current)
+
+    return [
+        header + "<blockquote>" + "\n".join(chunk) + "</blockquote>"
+        for chunk in chunks
+    ]
+
+
+def format_deleted_media_caption(row: dict[str, Any]) -> str:
+    msg_type = str(row.get("msg_type") or "other")
+    label = MEDIA_LABELS.get(msg_type, "Медиа")
+    name = escape_clip(str(row.get("sender_name") or "Неизвестно"), 100)
+    caption = (
+        f"🗑 <b>Удалено: {label}</b>\n"
+        f"👤 <b>{name}</b> · чат <code>{row.get('chat_id')}</code>"
+    )
+    text = row.get("text")
+    if isinstance(text, str) and text.strip():
+        caption += "\n\n💬 " + escape_clip(text, 550)
+    return caption
+
+
+def format_reply_media_caption(msg_type: str, sender_name: str, text: str | None) -> str:
+    label = MEDIA_LABELS.get(msg_type, "Медиа")
+    name = escape_clip(sender_name or "Неизвестно", 100)
+    caption = (
+        "↩️ <b>Медиа из сообщения, на которое вы ответили</b>\n"
+        f"👤 <b>{name}</b> · {label}"
+    )
+    if text and text.strip():
+        caption += "\n\n💬 " + escape_clip(text, 500)
+    return caption
+
+
+def format_welcome(subscription_until: str | None = None) -> str:
+    text = (
+        "✅ <b>Бот подключён!</b>\n\n"
+        "Теперь я сам пришлю сюда:\n"
+        "🗑️ удалённые сообщения собеседника\n"
+        "✏️ изменённые сообщения (что было и что стало)\n"
+        "⏳ исчезающие фото и видео, если ответить на них\n\n"
+        "🔍 Проверьте: попросите друга написать вам и удалить сообщение."
+    )
+    if subscription_until and subscription_until.strip():
+        text += f"\n\n💎 Подписка активна до {html.escape(subscription_until.strip())}"
+    return text
+
+
+# ---------------------------------------------------------------------------
+# SQLite storage
+# ---------------------------------------------------------------------------
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS messages (
+    chat_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    sender_id INTEGER,
+    sender_name TEXT NOT NULL DEFAULT '',
+    msg_type TEXT NOT NULL,
+    text TEXT,
+    file_id TEXT,
+    business_connection_id TEXT,
+    is_owner INTEGER NOT NULL DEFAULT 0,
+    reply_to_message_id INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    is_deleted INTEGER NOT NULL DEFAULT 0,
+    deleted_at INTEGER,
+    PRIMARY KEY (chat_id, message_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_sender_id ON messages(sender_id);
+CREATE INDEX IF NOT EXISTS idx_messages_is_deleted ON messages(is_deleted);
+
+CREATE TABLE IF NOT EXISTS business_connections (
+    connection_id TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL,
+    user_chat_id INTEGER,
+    is_enabled INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+"""
+
+
+class Database:
+    """Small aiosqlite wrapper. All writes are committed immediately."""
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self._conn: aiosqlite.Connection | None = None
+        self._delete_lock = asyncio.Lock()
+
+    @property
+    def conn(self) -> aiosqlite.Connection:
+        if self._conn is None:
+            raise RuntimeError("База данных не подключена")
+        return self._conn
+
+    async def connect(self) -> None:
+        if self._conn is not None:
+            return
+
+        if self.path != ":memory:":
+            db_file = Path(self.path).expanduser().resolve()
+            db_file.parent.mkdir(parents=True, exist_ok=True)
+
+        self._conn = await aiosqlite.connect(self.path)
+        self._conn.row_factory = aiosqlite.Row
+        await self._conn.execute("PRAGMA journal_mode=WAL")
+        await self._conn.execute("PRAGMA synchronous=NORMAL")
+        await self._conn.execute("PRAGMA busy_timeout=5000")
+        await self._conn.executescript(SCHEMA)
+        await self._conn.commit()
+
+    async def close(self) -> None:
+        if self._conn is not None:
+            await self._conn.close()
+            self._conn = None
+
+    async def upsert_message(self, message: ParsedMessage) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO messages (
+                chat_id, message_id, sender_id, sender_name, msg_type, text, file_id,
+                business_connection_id, is_owner, reply_to_message_id,
+                created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(chat_id, message_id) DO UPDATE SET
+                sender_id = excluded.sender_id,
+                sender_name = excluded.sender_name,
+                msg_type = excluded.msg_type,
+                text = excluded.text,
+                file_id = excluded.file_id,
+                business_connection_id = excluded.business_connection_id,
+                is_owner = excluded.is_owner,
+                reply_to_message_id = excluded.reply_to_message_id,
+                updated_at = excluded.updated_at
+            """,
+            (
+                message.chat_id,
+                message.message_id,
+                message.sender_id,
+                message.sender_name,
+                message.msg_type,
+                message.text,
+                message.file_id,
+                message.business_connection_id,
+                int(message.is_owner),
+                message.reply_to_message_id,
+                message.timestamp,
+                message.timestamp,
+            ),
+        )
+        await self.conn.commit()
+
+    async def get_message(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND message_id = ?",
+            (chat_id, message_id),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return dict(row) if row is not None else None
+
+    async def get_connection(self, connection_id: str) -> dict[str, Any] | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM business_connections WHERE connection_id = ?",
+            (connection_id,),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return dict(row) if row is not None else None
+
+    async def get_owner_connection_ids(self, user_id: int) -> list[str]:
+        """All business connection IDs that belong to one Telegram user.
+
+        A user can reconnect Telegram Business (new connection_id, old one
+        kept as disabled), so messages saved earlier may belong to an older
+        connection of the same owner.
+        """
+        cursor = await self.conn.execute(
+            "SELECT connection_id FROM business_connections WHERE user_id = ?",
+            (user_id,),
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [str(row[0]) for row in rows]
+
+    async def claim_deleted(
+        self,
+        chat_id: int,
+        message_ids: Sequence[int],
+        connection_ids: Sequence[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Atomically mark messages as deleted and return the newly claimed rows.
+
+        Rows are kept in SQLite as history (``is_deleted=1``, ``deleted_at``).
+        Already-deleted rows are not returned, preventing duplicate notifications.
+        When several business accounts are connected, ``connection_ids`` scopes
+        the claim to the connections of the account that received the update
+        (including older reconnects of the same owner).
+        """
+        ids = list(dict.fromkeys(int(mid) for mid in message_ids))
+        if not ids:
+            return []
+
+        placeholders = ",".join("?" for _ in ids)
+        now = int(time.time())
+        conn_filter = ""
+        conn_params: list[Any] = []
+        if connection_ids:
+            conn_placeholders = ",".join("?" for _ in connection_ids)
+            conn_filter = f" AND business_connection_id IN ({conn_placeholders})"
+            conn_params = list(connection_ids)
+
+        select_params: list[Any] = [chat_id, *ids, *conn_params]
+
+        async with self._delete_lock:
+            cursor = await self.conn.execute(
+                f"""
+                SELECT * FROM messages
+                WHERE chat_id = ? AND message_id IN ({placeholders})
+                  AND is_deleted = 0{conn_filter}
+                ORDER BY message_id ASC
+                """,
+                tuple(select_params),
+            )
+            rows = [dict(row) for row in await cursor.fetchall()]
+            await cursor.close()
+
+            if rows:
+                claimed_ids = [int(row["message_id"]) for row in rows]
+                update_placeholders = ",".join("?" for _ in claimed_ids)
+                update_params: list[Any] = [now, chat_id, *claimed_ids, *conn_params]
+                await self.conn.execute(
+                    f"""
+                    UPDATE messages
+                    SET is_deleted = 1, deleted_at = ?
+                    WHERE chat_id = ? AND message_id IN ({update_placeholders}){conn_filter}
+                    """,
+                    tuple(update_params),
+                )
+                await self.conn.commit()
+
+        return rows
+
+    async def save_connection(self, connection: BusinessConnection) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO business_connections (
+                connection_id, user_id, user_chat_id, is_enabled, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(connection_id) DO UPDATE SET
+                user_id = excluded.user_id,
+                user_chat_id = excluded.user_chat_id,
+                is_enabled = excluded.is_enabled,
+                updated_at = excluded.updated_at
+            """,
+            (
+                connection.id,
+                connection.user.id,
+                connection.user_chat_id,
+                int(connection.is_enabled),
+                int(time.time()),
+            ),
+        )
+        await self.conn.commit()
+
+
+# ---------------------------------------------------------------------------
+# Bot handlers
+# ---------------------------------------------------------------------------
+
+
+class BusinessLogger:
+    """Registers business handlers and routes notifications to each owner's DM."""
+
+    def __init__(
+        self,
+        bot: Bot,
+        db: Database,
+        owner_id: int,
+        subscription_until: str | None = None,
+    ) -> None:
+        self.bot = bot
+        self.db = db
+        # OWNER_ID from .env is the primary owner and the fallback for updates
+        # where the business connection cannot be resolved.
+        self.owner_id = owner_id
+        self.subscription_until = (subscription_until or "").strip()
+        # connection_id -> (owner user id, owner DM chat id)
+        self._owner_cache: dict[str, tuple[int, int]] = {}
+        self.router = Router(name="business_logger")
+        self.router.message.register(self.handle_start, CommandStart())
+        self.router.business_connection.register(self.handle_business_connection)
+        self.router.business_message.register(self.handle_business_message)
+        self.router.edited_business_message.register(self.handle_edited_business_message)
+        self.router.deleted_business_messages.register(self.handle_deleted_business_messages)
+        self.router.errors.register(self.handle_error)
+
+    async def _resolve_owner(self, connection_id: str | None) -> tuple[int, int]:
+        """Return ``(owner_user_id, owner_dm_chat_id)`` for a connection.
+
+        One bot can be connected to several Telegram Business accounts. Each
+        connection has its own owner, and all notifications must go to that
+        owner's DM instead of the primary ``OWNER_ID`` from ``.env``.
+        """
+        if not connection_id:
+            return self.owner_id, self.owner_id
+
+        cached = self._owner_cache.get(connection_id)
+        if cached is not None:
+            return cached
+
+        row = await self.db.get_connection(connection_id)
+        if row is not None:
+            owner_user = int(row["user_id"])
+            owner_chat = int(row.get("user_chat_id") or owner_user)
+            self._owner_cache[connection_id] = (owner_user, owner_chat)
+            return owner_user, owner_chat
+
+        # Telegram may deliver business_message before business_connection.
+        try:
+            connection = await self.bot.get_business_connection(connection_id)
+        except Exception:
+            logger.exception(
+                "Не удалось получить business connection %s; использую OWNER_ID=%s",
+                connection_id,
+                self.owner_id,
+            )
+            return self.owner_id, self.owner_id
+
+        await self.db.save_connection(connection)
+        owner_user = connection.user.id
+        owner_chat = connection.user_chat_id or owner_user
+        self._owner_cache[connection_id] = (owner_user, owner_chat)
+        logger.info(
+            "Обнаружено подключение %s: владелец %s, чат для уведомлений %s",
+            connection_id,
+            owner_user,
+            owner_chat,
+        )
+        return owner_user, owner_chat
+
+    # ----- sending helpers -------------------------------------------------
+
+    async def _send_text(self, text: str, chat_id: int | None = None) -> bool:
+        """Send an HTML message to the owner's private chat with the bot."""
+        target = self.owner_id if chat_id is None else chat_id
+        try:
+            await self.bot.send_message(
+                chat_id=target,
+                text=text,
+                parse_mode=ParseMode.HTML,
+            )
+            return True
+        except Exception:
+            logger.exception("Не удалось отправить уведомление владельцу %s", target)
+            return False
+
+    async def _send_media_file(
+        self,
+        msg_type: str,
+        file_id: str | InputFile,
+        caption: str | None,
+        chat_id: int | None = None,
+        *,
+        disable_notification: bool = False,
+    ) -> Any:
+        """Send one media file (by file_id or upload) to the owner's DM.
+
+        Returns the sent Message. Stickers and video notes cannot have captions
+        in Telegram, so for them the caption is sent as a separate text message
+        before the file.
+        """
+        target = self.owner_id if chat_id is None else chat_id
+
+        if msg_type == "photo":
+            return await self.bot.send_photo(
+                chat_id=target,
+                photo=file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                disable_notification=disable_notification,
+            )
+        if msg_type == "video":
+            return await self.bot.send_video(
+                chat_id=target,
+                video=file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                disable_notification=disable_notification,
+            )
+        if msg_type == "voice":
+            return await self.bot.send_voice(
+                chat_id=target,
+                voice=file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                disable_notification=disable_notification,
+            )
+        if msg_type == "animation":
+            return await self.bot.send_animation(
+                chat_id=target,
+                animation=file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                disable_notification=disable_notification,
+            )
+        if msg_type == "document":
+            return await self.bot.send_document(
+                chat_id=target,
+                document=file_id,
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+                disable_notification=disable_notification,
+            )
+        if msg_type == "sticker":
+            if caption:
+                await self._send_text(caption, chat_id=target)
+            return await self.bot.send_sticker(
+                chat_id=target,
+                sticker=file_id,
+                disable_notification=disable_notification,
+            )
+        if msg_type == "video_note":
+            if caption:
+                await self._send_text(caption, chat_id=target)
+            return await self.bot.send_video_note(
+                chat_id=target,
+                video_note=file_id,
+                disable_notification=disable_notification,
+            )
+        raise ValueError(f"Неподдерживаемый тип медиа: {msg_type}")
+
+    @staticmethod
+    def _should_retry_via_download(exc: Exception) -> bool:
+        """Errors that mean "this file_id can't be reused, re-upload the file".
+
+        - Self-destructing (view-once) media: Telegram says
+          "can't use file of type SelfDestructingPhoto as Photo".
+        - Video notes / other files whose file reference expired:
+          "Bad Request: FILE_REFERENCE_EXPIRED".
+        """
+        normalized = str(exc).lower().replace("-", "").replace(" ", "").replace("_", "")
+        markers = (
+            "selfdestruct",
+            "filereferenceexpired",
+            "filereference",
+            "wrongfileidentifier",
+        )
+        return any(marker in normalized for marker in markers)
+
+    async def _send_media_via_download(
+        self,
+        msg_type: str,
+        file_id: str,
+        caption: str | None,
+        chat_id: int | None = None,
+    ) -> bool:
+        """Fallback for file_ids that Telegram refuses to reuse directly.
+
+        Self-destructing (view-once) media and expired file references cannot be
+        passed to sendPhoto/sendVideoNote as file_id. Download the file through
+        getFile and upload it to the owner's DM as a new regular file instead.
+        """
+        try:
+            tg_file = await self.bot.get_file(file_id)
+            if not tg_file.file_path:
+                logger.warning("Telegram не вернул file_path для %s", msg_type)
+                return False
+
+            buffer = await self.bot.download_file(tg_file.file_path)
+            if buffer is None:
+                logger.warning("Не удалось скачать %s по file_path", msg_type)
+                return False
+
+            buffer.seek(0)
+            data = buffer.read()
+            if not data:
+                logger.warning("Скачанный %s пуст", msg_type)
+                return False
+
+            filename = Path(tg_file.file_path).name or f"{msg_type}.bin"
+            upload = BufferedInputFile(data, filename=filename)
+            # Stickers and video notes cannot carry captions, so the caption was
+            # already sent as a separate message during the failed first attempt.
+            retry_caption = None if msg_type in {"sticker", "video_note"} else caption
+            await self._send_media_file(msg_type, upload, retry_caption, chat_id=chat_id)
+            logger.info(
+                "Медиа %s отправлено через скачивание и повторную загрузку (%s байт)",
+                msg_type,
+                len(data),
+            )
+            return True
+        except Exception:
+            logger.exception("Не удалось скачать и переслать медиа типа %s", msg_type)
+            return False
+
+    async def send_media_with_fallback(
+        self,
+        msg_type: str,
+        file_id: str | None,
+        caption: str,
+        *,
+        chat_id: int | None = None,
+        missing_note: str = "Файл недоступен: отсутствует file_id.",
+        failure_note: str = "Не удалось отправить файл по file_id.",
+    ) -> bool:
+        """Send a media file; if that is impossible, still deliver the caption."""
+        target = self.owner_id if chat_id is None else chat_id
+
+        if not file_id:
+            await self._send_text(caption + f"\n\n⚠️ <i>{missing_note}</i>", chat_id=target)
+            return False
+
+        try:
+            await self._send_media_file(msg_type, file_id, caption, chat_id=target)
+            return True
+        except TelegramBadRequest as exc:
+            if self._should_retry_via_download(exc):
+                logger.info(
+                    "Медиа %s нельзя переиспользовать по file_id (%s) — пробую скачать и отправить заново",
+                    msg_type,
+                    str(exc).split(":")[-1].strip(),
+                )
+                if await self._send_media_via_download(
+                    msg_type, file_id, caption, chat_id=target
+                ):
+                    return True
+            logger.exception(
+                "Не удалось отправить медиа типа %s владельцу %s", msg_type, target
+            )
+            await self._send_text(
+                caption + f"\n\n⚠️ <i>{failure_note}</i>", chat_id=target
+            )
+            return False
+        except Exception:
+            logger.exception(
+                "Не удалось отправить медиа типа %s владельцу %s", msg_type, target
+            )
+            await self._send_text(
+                caption + f"\n\n⚠️ <i>{failure_note}</i>", chat_id=target
+            )
+            return False
+
+    # ----- handlers --------------------------------------------------------
+
+    async def handle_start(self, message: Message) -> None:
+        """/start in the bot DM: send the onboarding / subscription message."""
+        if message.from_user is None:
+            return
+        await self._send_text(
+            format_welcome(self.subscription_until),
+            chat_id=message.from_user.id,
+        )
+
+    async def handle_business_connection(self, connection: BusinessConnection) -> None:
+        previous = await self.db.get_connection(connection.id)
+        await self.db.save_connection(connection)
+        owner_chat = connection.user_chat_id or connection.user.id
+        self._owner_cache[connection.id] = (connection.user.id, owner_chat)
+        logger.info(
+            "Business connection %s: user=%s chat=%s enabled=%s",
+            connection.id,
+            connection.user.id,
+            owner_chat,
+            connection.is_enabled,
+        )
+        if connection.user.id != self.owner_id:
+            logger.info(
+                "Подключён дополнительный владелец %s — уведомления пойдут в его ЛС %s",
+                connection.user.id,
+                owner_chat,
+            )
+
+        # Greet the owner only when the connection becomes enabled (first time
+        # or after being disabled), not on every repeated connection update.
+        was_enabled = bool(previous and previous.get("is_enabled"))
+        if connection.is_enabled and not was_enabled:
+            await self._send_text(format_welcome(self.subscription_until), chat_id=owner_chat)
+
+    async def handle_business_message(self, message: Message) -> None:
+        owner_user, owner_chat = await self._resolve_owner(message.business_connection_id)
+        record = parse_message(message, owner_user)
+        await self.db.upsert_message(record)
+        logger.debug(
+            "Сохранено сообщение chat=%s message=%s type=%s owner=%s",
+            record.chat_id,
+            record.message_id,
+            record.msg_type,
+            record.is_owner,
+        )
+
+        # Owner replied to a message: if the replied media is disappearing
+        # (view-once), forward the file to the owner DM.
+        if record.is_owner and message.reply_to_message is not None:
+            await self.forward_replied_media(message, record, owner_user, owner_chat)
+
+    async def forward_replied_media(
+        self,
+        message: Message,
+        parsed: ParsedMessage,
+        owner_user: int,
+        owner_chat: int,
+    ) -> None:
+        replied = message.reply_to_message
+        if replied is None:
+            return
+
+        # Self-destructing (view-once) media may not arrive as a separate
+        # business_message. Save the replied message now so it is archived too.
+        replied_record = parse_message(replied, owner_user)
+        if await self.db.get_message(replied_record.chat_id, replied_record.message_id) is None:
+            await self.db.upsert_message(replied_record)
+
+        msg_type, file_id, text = extract_content(replied)
+        _, sender_name, _ = extract_sender(replied, owner_user)
+
+        # If Telegram did not include the media in reply_to_message (e.g. it has
+        # already disappeared), fall back to the copy stored in SQLite.
+        if msg_type not in REPLY_FORWARD_TYPES or not file_id:
+            row = await self.db.get_message(parsed.chat_id, replied.message_id)
+            if row is None:
+                return
+            if row.get("msg_type") not in REPLY_FORWARD_TYPES or not row.get("file_id"):
+                return
+            msg_type = str(row["msg_type"])
+            file_id = str(row["file_id"])
+            text = str(row.get("text") or "")
+            sender_name = str(row.get("sender_name") or sender_name)
+
+        # Owner replied to media. Only disappearing (view-once) media should be
+        # forwarded. Bot API has no "view once" flag, but regular media can be
+        # re-sent by file_id, while self-destructing/expired media is rejected
+        # by Telegram ("SelfDestructingPhoto", "FILE_REFERENCE_EXPIRED", ...).
+        # Probe silently: a reusable file is deleted right away and not reported.
+        caption = format_reply_media_caption(msg_type, sender_name, text)
+        try:
+            probe = await self._send_media_file(
+                msg_type,
+                file_id,
+                None,
+                chat_id=owner_chat,
+                disable_notification=True,
+            )
+        except TelegramBadRequest as exc:
+            if not self._should_retry_via_download(exc):
+                logger.exception(
+                    "Владелец ответил на %s (message_id=%s), но отправить его не удалось",
+                    msg_type,
+                    replied.message_id,
+                )
+                return
+            logger.info(
+                "Исчезающее медиа %s (message_id=%s) — пересылаю файл в ЛС",
+                msg_type,
+                replied.message_id,
+            )
+            await self.send_media_with_fallback(
+                msg_type,
+                file_id,
+                caption,
+                chat_id=owner_chat,
+                missing_note="В сообщении, на которое вы ответили, нет file_id.",
+                failure_note="Не удалось переслать файл из сообщения, на которое вы ответили.",
+            )
+            return
+        except Exception:
+            logger.exception(
+                "Не удалось проверить медиа %s (message_id=%s) при ответе владельца",
+                msg_type,
+                replied.message_id,
+            )
+            return
+
+        probe_id = getattr(probe, "message_id", None)
+        if probe_id is not None:
+            try:
+                await self.bot.delete_message(chat_id=owner_chat, message_id=probe_id)
+            except Exception:
+                logger.warning(
+                    "Не удалось удалить пробное медиа message_id=%s в чате %s",
+                    probe_id,
+                    owner_chat,
+                )
+        logger.debug(
+            "Медиа %s (message_id=%s) обычное (не исчезающее) — не пересылаю",
+            msg_type,
+            replied.message_id,
+        )
+
+    async def handle_edited_business_message(self, message: Message) -> None:
+        owner_user, owner_chat = await self._resolve_owner(message.business_connection_id)
+        record = parse_message(message, owner_user)
+        old = await self.db.get_message(record.chat_id, record.message_id)
+
+        # Always keep the stored copy up to date (including owner's own edits).
+        await self.db.upsert_message(record)
+
+        if record.is_owner:
+            logger.debug(
+                "Обновлено исходящее сообщение chat=%s message=%s (без уведомления)",
+                record.chat_id,
+                record.message_id,
+            )
+            return
+
+        # Ignore edit updates that did not actually change the stored content.
+        if old is not None:
+            old_signature = (
+                old.get("msg_type"),
+                old.get("text") or "",
+                old.get("file_id") or None,
+            )
+            new_signature = (record.msg_type, record.text or "", record.file_id or None)
+            if old_signature == new_signature:
+                return
+
+        notification = format_edit_notification(record, old)
+        await self._send_text(notification, chat_id=owner_chat)
+
+    async def handle_deleted_business_messages(self, deleted: BusinessMessagesDeleted) -> None:
+        chat_id = deleted.chat.id
+        owner_user, owner_chat = await self._resolve_owner(deleted.business_connection_id)
+        # Include all connection IDs of this owner: after reconnecting Telegram
+        # Business the connection ID changes, while messages saved earlier keep
+        # the old connection ID.
+        connection_ids = await self.db.get_owner_connection_ids(owner_user)
+        conn_id = deleted.business_connection_id
+        if conn_id and conn_id not in connection_ids:
+            connection_ids.append(conn_id)
+        rows = await self.db.claim_deleted(chat_id, deleted.message_ids, connection_ids or None)
+        if not rows:
+            logger.info(
+                "Удаление chat=%s ids=%s conn=%s owner=%s: записей для обработки нет "
+                "(возможно, сообщение отправлено до запуска бота — содержимое недоступно)",
+                chat_id,
+                list(deleted.message_ids),
+                conn_id,
+                owner_chat,
+            )
+            return
+
+        # "Свои удаления" — удаления сообщений, отправленных владельцем, не уведомляют.
+        # is_owner в БД мог быть посчитан против OWNER_ID из .env до того, как
+        # подключение друга было распознано, поэтому пересчитываем его по
+        # фактическому владельцу этого business_connection_id.
+        to_notify: list[dict[str, Any]] = []
+        for row in rows:
+            stored_owner = bool(row.get("is_owner"))
+            sender_id = int(row.get("sender_id") or 0)
+            if sender_id == owner_user:
+                is_owner = True
+            elif sender_id == self.owner_id and owner_user != self.owner_id:
+                is_owner = False
+            else:
+                is_owner = stored_owner
+            if not is_owner:
+                to_notify.append(row)
+
+        logger.info(
+            "Удаление chat=%s ids=%s conn=%s owner=%s: найдено=%s, к уведомлению=%s",
+            chat_id,
+            list(deleted.message_ids),
+            deleted.business_connection_id,
+            owner_chat,
+            len(rows),
+            len(to_notify),
+        )
+        if not to_notify:
+            logger.info(
+                "Удаление chat=%s: только исходящие сообщения владельца, уведомление не нужно",
+                chat_id,
+            )
+            return
+
+        text_rows = [row for row in to_notify if row.get("msg_type") not in MEDIA_TYPES]
+        media_rows = [row for row in to_notify if row.get("msg_type") in MEDIA_TYPES]
+
+        # Several deleted text messages -> one numbered list.
+        for notification in build_deleted_text_messages(text_rows):
+            await self._send_text(notification, chat_id=owner_chat)
+
+        # Deleted media -> caption + the file itself by file_id.
+        for row in media_rows:
+            caption = format_deleted_media_caption(row)
+            await self.send_media_with_fallback(
+                str(row["msg_type"]),
+                row.get("file_id"),
+                caption,
+                chat_id=owner_chat,
+            )
+
+    async def handle_error(self, event: ErrorEvent) -> bool:
+        exc = getattr(event, "exception", None)
+        update = getattr(event, "update", None)
+        logger.error(
+            "Ошибка при обработке обновления update_id=%s: %s",
+            getattr(update, "update_id", None),
+            exc,
+            exc_info=exc if isinstance(exc, BaseException) else None,
+        )
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Lightweight HTTP server for Render / UptimeRobot
+# ---------------------------------------------------------------------------
+
+
+async def health_handler(_: web.Request) -> web.Response:
+    return web.Response(status=200, text="OK")
+
+
+def create_health_app() -> web.Application:
+    app = web.Application()
+    app.router.add_get("/", health_handler)
+    app.router.add_get("/health", health_handler)
+    return app
+
+
+async def start_health_server(port: int, host: str = "0.0.0.0") -> web.AppRunner:
+    app = create_health_app()
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, host=host, port=port)
+    try:
+        await site.start()
+    except Exception:
+        await runner.cleanup()
+        raise
+    logger.info("HTTP health-сервер слушает http://%s:%s/", host, port)
+    return runner
+
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+
+async def main() -> None:
+    configure_logging()
+
+    try:
+        settings = load_settings()
+    except ValueError as exc:
+        logger.error("Ошибка конфигурации: %s", exc)
+        raise SystemExit(1) from exc
+
+    try:
+        bot = Bot(
+            token=settings.bot_token,
+            default=DefaultBotProperties(parse_mode=ParseMode.HTML),
+        )
+    except TokenValidationError as exc:
+        logger.error("Некорректный BOT_TOKEN: проверьте значение из @BotFather (%s)", exc)
+        raise SystemExit(1) from exc
+
+    db = Database(settings.db_path)
+    runner: web.AppRunner | None = None
+
+    try:
+        await db.connect()
+        runner = await start_health_server(settings.port)
+
+        service = BusinessLogger(
+            bot=bot,
+            db=db,
+            owner_id=settings.owner_id,
+            subscription_until=settings.subscription_until,
+        )
+        dispatcher = Dispatcher()
+        dispatcher.include_router(service.router)
+
+        me = await bot.get_me()
+        logger.info(
+            "Бот @%s (id=%s) запущен; OWNER_ID=%s; БД=%s",
+            me.username or "?",
+            me.id,
+            settings.owner_id,
+            settings.db_path,
+        )
+        await dispatcher.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
+    finally:
+        if runner is not None:
+            await runner.cleanup()
+        await db.close()
+        await bot.session.close()
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Остановка бота")

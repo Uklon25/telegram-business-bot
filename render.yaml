@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: telegram-business-bot
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    healthCheckPath: /
+    autoDeployTrigger: commit
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: SUBSCRIPTION_UNTIL
+        sync: false
+      - key: DB_PATH
+        value: messages.db
+      - key: PYTHON_VERSION
+        value: 3.14.10
