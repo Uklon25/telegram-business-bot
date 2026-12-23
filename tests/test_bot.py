@@ -21,12 +21,19 @@ CONN_ID = "conn-1"
 def make_message(message_id=1, *, sender_id=INTERLOCUTOR_ID, first_name="Иван", text=None, caption=None,
                  photo=None, video=None, voice=None, video_note=None, sticker=None, document=None,
                  animation=None, reply_to=None, business_connection_id=CONN_ID, sender_business_bot=None,
-                 chat_id=CHAT_ID, date=1700000000, successful_payment=None):
+                 chat_id=CHAT_ID, date=1700000000, successful_payment=None,
+                 username=None, chat_username=None):
+    chat = {"id": chat_id, "type": "private", "first_name": "Иван" if chat_id == INTERLOCUTOR_ID else "Владелец"}
+    if chat_username:
+        chat["username"] = chat_username
+    from_user = {"id": sender_id, "is_bot": False, "first_name": first_name, "last_name": "Петров" if first_name == "Иван" else ""}
+    if username:
+        from_user["username"] = username
     data = {
         "message_id": message_id,
         "date": date,
-        "chat": {"id": chat_id, "type": "private", "first_name": "Иван" if chat_id == INTERLOCUTOR_ID else "Владелец"},
-        "from": {"id": sender_id, "is_bot": False, "first_name": first_name, "last_name": "Петров" if first_name == "Иван" else ""},
+        "chat": chat,
+        "from": from_user,
     }
     if business_connection_id is not None:
         data["business_connection_id"] = business_connection_id
@@ -124,7 +131,7 @@ class BotTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.service.router.deleted_business_messages.handlers), 1)
         self.assertEqual(len(self.service.router.business_connection.handlers), 1)
         self.assertEqual(len(self.service.router.pre_checkout_query.handlers), 1)
-        self.assertEqual(len(self.service.router.callback_query.handlers), 3)
+        self.assertEqual(len(self.service.router.callback_query.handlers), 4)
         from aiogram import Dispatcher
         dp = Dispatcher()
         dp.include_router(self.service.router)
@@ -3254,7 +3261,7 @@ class NewFeaturesTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             set(dump["tables"]),
             {"users", "business_connections", "messages", "subscriptions",
-             "payments", "promo_codes", "promo_redemptions"},
+             "payments", "promo_codes", "promo_redemptions", "profiles"},
         )
         self.assertEqual(dump["tables"]["users"][0]["username"], "buyer")
         self.assertEqual(dump["tables"]["messages"][0]["text"], "secret")
@@ -3752,6 +3759,393 @@ class NewFeaturesTestCase(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.reset_mock()
         self.assertTrue(await self.service.handle_error(conflict_event))
         self.bot.send_message.assert_not_awaited()
+
+    async def test_73_profiles_and_channel_header(self):
+        from types import SimpleNamespace
+
+        msg = make_message(
+            1, text="Привет", username="ivan_nick", chat_username="ivan_nick",
+        )
+        parsed = app.parse_message(msg, OWNER_ID)
+        self.assertEqual(parsed.sender_username, "ivan_nick")
+        self.assertEqual(parsed.chat_username, "ivan_nick")
+        self.assertEqual(parsed.chat_name, "Иван")
+
+        channel_id = -1004352981142
+        service = app.BusinessLogger(
+            self.bot, self.db, OWNER_ID, bot_username="test_bot",
+            log_channel_id=channel_id,
+        )
+        await service.handle_business_message(make_message(
+            10, text="Входящее", username="ivan_nick", chat_username="ivan_nick",
+        ))
+        peer = await self.db.get_profile(CHAT_ID)
+        self.assertEqual(peer["username"], "ivan_nick")
+        self.assertEqual(peer["full_name"], "Иван Петров")
+        call = self.bot.send_message.await_args
+        header = call.kwargs["text"]
+        self.assertIn("📩 <b>Входящее</b>", header)
+        self.assertIn("🔌 Владелец:", header)
+        self.assertIn("👥 Собеседник: Иван Петров · <code>@ivan_nick</code>", header)
+        self.assertIn("✍️ Написал:", header)
+        self.assertEqual(call.kwargs["chat_id"], channel_id)
+        kb = call.kwargs["reply_markup"].inline_keyboard
+        callbacks = [btn.callback_data for row in kb for btn in row]
+        self.assertEqual(
+            callbacks,
+            [f"lc:o:{OWNER_ID}:{CHAT_ID}", "lc:l:0"],
+        )
+        self.bot.send_message.reset_mock()
+
+        # Outgoing message remembers the owner's profile and shows both users.
+        await service.handle_business_message(make_message(
+            11, sender_id=OWNER_ID, first_name="Владелец",
+            text="Ответ", username="owner_nick", chat_username="ivan_nick",
+        ))
+        owner = await self.db.get_profile(OWNER_ID)
+        self.assertEqual(owner["username"], "owner_nick")
+        header = self.bot.send_message.await_args.kwargs["text"]
+        self.assertIn("📤 <b>Исходящее</b>", header)
+        self.assertIn("Владелец: Владелец · <code>@owner_nick</code>", header)
+        self.assertIn("Собеседник: Иван Петров · <code>@ivan_nick</code>", header)
+
+        # Empty values never erase already stored profile fields.
+        await self.db.upsert_profile(CHAT_ID, username="", full_name="")
+        await self.db.upsert_profile(CHAT_ID, username="new_nick", full_name="")
+        peer = await self.db.get_profile(CHAT_ID)
+        self.assertEqual(peer["username"], "new_nick")
+        self.assertEqual(peer["full_name"], "Иван Петров")
+
+        # /start and business_connection remember profiles too.
+        await self.service.handle_start(make_message(
+            500, sender_id=444, chat_id=444, first_name="Друг",
+            text="/start", username="friend_nick",
+        ))
+        friend = await self.db.get_profile(444)
+        self.assertEqual(friend["username"], "friend_nick")
+        await self.service.handle_business_connection(SimpleNamespace(
+            id="conn-profile",
+            user=SimpleNamespace(
+                id=555, username="biz_owner", full_name="Бизнес Владелец"
+            ),
+            user_chat_id=555, is_enabled=True,
+        ))
+        owner555 = await self.db.get_profile(555)
+        self.assertEqual(owner555["username"], "biz_owner")
+        self.assertEqual(owner555["full_name"], "Бизнес Владелец")
+
+        # get_owner_chats prefers profiles and falls back to sender_name.
+        await self.db.upsert_message(app.ParsedMessage(
+            chat_id=777, message_id=1, sender_id=777, sender_name="Старое Имя",
+            msg_type="text", text="x", file_id=None,
+            business_connection_id=CONN_ID, is_owner=False,
+            reply_to_message_id=None, timestamp=1_700_000_500,
+        ))
+        chats = await self.db.get_owner_chats(OWNER_ID)
+        by_id = {int(c["chat_id"]): c for c in chats}
+        self.assertEqual(by_id[CHAT_ID]["peer_name"], "Иван Петров")
+        self.assertEqual(by_id[CHAT_ID]["peer_username"], "new_nick")
+        self.assertEqual(by_id[777]["peer_name"], "Старое Имя")
+        self.assertEqual(by_id[777]["peer_username"], "")
+        self.assertEqual(by_id[CHAT_ID]["owner_username"], "owner_nick")
+
+        # Backup now contains the profiles table.
+        dump = await self.db.export_backup()
+        self.assertIn("profiles", dump["tables"])
+
+    async def test_74_log_chats_list_and_chats_command(self):
+        from types import SimpleNamespace
+
+        await self.db.save_connection(SimpleNamespace(
+            id="conn-a", user=SimpleNamespace(id=OWNER_ID),
+            user_chat_id=OWNER_ID, is_enabled=True,
+        ))
+        await self.db.save_connection(SimpleNamespace(
+            id="conn-b", user=SimpleNamespace(id=333),
+            user_chat_id=333, is_enabled=True,
+        ))
+        await self.db.upsert_profile(
+            OWNER_ID, username="owner1", full_name="Первый Владелец"
+        )
+        await self.db.upsert_profile(
+            333, username="owner2", full_name="Второй Владелец"
+        )
+        await self.db.upsert_profile(
+            207, username="peer207", full_name="Пир 207"
+        )
+        base = 1_700_100_000
+        # Chats 201..206 belong to owner 111, chat 207 belongs to owner 333.
+        for index, chat_id in enumerate(range(201, 207), start=1):
+            await self.db.upsert_message(app.ParsedMessage(
+                chat_id=chat_id, message_id=1, sender_id=chat_id,
+                sender_name=f"Друг {chat_id}", msg_type="text", text="привет",
+                file_id=None, business_connection_id="conn-a", is_owner=False,
+                reply_to_message_id=None, timestamp=base + index,
+            ))
+        await self.db.upsert_message(app.ParsedMessage(
+            chat_id=207, message_id=1, sender_id=207,
+            sender_name="Друг 207", msg_type="text", text="привет",
+            file_id=None, business_connection_id="conn-b", is_owner=False,
+            reply_to_message_id=None, timestamp=base + 50,
+        ))
+
+        self.assertEqual(await self.db.get_business_owners(), [OWNER_ID, 333])
+        chats, total = await self.db.get_log_chats(limit=6, offset=0)
+        self.assertEqual(total, 7)
+        self.assertEqual([int(c["chat_id"]) for c in chats], [207, 206, 205, 204, 203, 202])
+        self.assertEqual(int(chats[0]["owner_id"]), 333)
+        self.assertEqual(chats[0]["owner_username"], "owner2")
+        self.assertEqual(chats[0]["owner_name"], "Второй Владелец")
+        self.assertEqual(chats[0]["peer_name"], "Пир 207")
+        self.assertEqual(chats[0]["peer_username"], "peer207")
+        self.assertEqual(chats[1]["peer_name"], "Друг 206")
+        self.assertEqual(chats[1]["peer_username"], "")
+
+        group_id = -100999
+        service = app.BusinessLogger(
+            self.bot, self.db, OWNER_ID, bot_username="test_bot",
+            log_channel_id=group_id,
+        )
+
+        # Strangers and other owners cannot use /chats.
+        await service.handle_chats_command(make_message(
+            600, sender_id=333, chat_id=333, text="/chats",
+        ))
+        self.bot.send_message.assert_not_awaited()
+
+        # Owner in an unrelated chat gets nothing.
+        await service.handle_chats_command(make_message(
+            601, sender_id=OWNER_ID, chat_id=999, text="/chats",
+        ))
+        self.bot.send_message.assert_not_awaited()
+
+        # Owner in DM receives the chat list (silently).
+        await service.handle_chats_command(make_message(
+            602, sender_id=OWNER_ID, chat_id=OWNER_ID, text="/chats",
+        ))
+        call = self.bot.send_message.await_args
+        self.assertEqual(call.kwargs["chat_id"], OWNER_ID)
+        self.assertTrue(call.kwargs["disable_notification"])
+        text = call.kwargs["text"]
+        self.assertIn("Все переписки", text)
+        self.assertIn("Всего чатов: <b>7</b>", text)
+        self.assertIn("страница 1/2", text)
+        self.assertIn("<code>@owner2</code>", text)
+        self.assertIn("Пир 207 · <code>@peer207</code>", text)
+        kb = call.kwargs["reply_markup"].inline_keyboard
+        callbacks = [btn.callback_data for row in kb for btn in row]
+        self.assertEqual(callbacks[:6], [
+            "lc:o:333:207", "lc:o:111:206", "lc:o:111:205",
+            "lc:o:111:204", "lc:o:111:203", "lc:o:111:202",
+        ])
+        self.assertEqual(callbacks[-2:], ["lc:l:1", "lc:close"])
+        self.bot.send_message.reset_mock()
+
+        # Owner in the log supergroup can also send /chats.
+        await service.handle_chats_command(make_message(
+            603, sender_id=OWNER_ID, chat_id=group_id, text="/chats",
+        ))
+        call = self.bot.send_message.await_args
+        self.assertEqual(call.kwargs["chat_id"], group_id)
+        self.assertTrue(call.kwargs["disable_notification"])
+        self.bot.send_message.reset_mock()
+
+        # Next page edits the message in place.
+        cb = self._callback("lc:l:1")
+        await service.handle_log_callback(cb)
+        cb.answer.assert_awaited()
+        edit = self.bot.edit_message_text.await_args.kwargs
+        self.assertIn("страница 2/2", edit["text"])
+        self.assertIn("Друг 201", edit["text"])
+        kb = edit["reply_markup"].inline_keyboard
+        callbacks = [btn.callback_data for row in kb for btn in row]
+        self.assertEqual(callbacks, ["lc:o:111:201", "lc:l:0", "lc:close"])
+        self.bot.edit_message_text.reset_mock()
+
+        # Non-owner pressing list buttons is rejected.
+        cb = self._callback("lc:l:0", user_id=333)
+        await service.handle_log_callback(cb)
+        cb.answer.assert_awaited_once_with("Недоступно.", show_alert=True)
+        self.bot.edit_message_text.assert_not_awaited()
+
+        # Close deletes the viewer/list message.
+        cb = self._callback("lc:close")
+        await service.handle_log_callback(cb)
+        cb.answer.assert_awaited()
+        self.bot.delete_message.assert_awaited_once_with(chat_id=OWNER_ID, message_id=90)
+
+        # Payload parser edge cases.
+        self.assertEqual(app.parse_log_list_payload("lc:l:2"), 2)
+        for bad in [None, "lc:l:x", "lc:l:-1", "lc:l:1:2", "lc:o:1:2"]:
+            self.assertIsNone(app.parse_log_list_payload(bad))
+        self.assertEqual(app.parse_log_open_payload("lc:o:111:-100123"), (111, -100123))
+        self.assertEqual(app.parse_log_view_payload("lc:v:111:-100123:2"), (111, -100123, 2))
+        self.assertEqual(app.parse_log_copy_payload("lc:c:111:222:5:1"), (111, 222, 5, 1))
+        for bad in [None, "lc:o:111", "lc:o:x:222", "lc:v:1:2:-1",
+                    "lc:c:1:2:3", "lc:c:1:2:x:0"]:
+            self.assertIsNone(
+                app.parse_log_open_payload(bad)
+                or app.parse_log_view_payload(bad)
+                or app.parse_log_copy_payload(bad)
+            )
+
+    async def test_75_log_viewer_copy_and_restrictions(self):
+        from types import SimpleNamespace
+
+        await self.db.save_connection(SimpleNamespace(
+            id=CONN_ID, user=SimpleNamespace(id=OWNER_ID),
+            user_chat_id=OWNER_ID, is_enabled=True,
+        ))
+        await self.db.upsert_profile(
+            OWNER_ID, username="owner_nick", full_name="Владелец Аккаунта"
+        )
+        await self.db.upsert_profile(
+            CHAT_ID, username="peer_nick", full_name="Иван Секретный"
+        )
+        base = 1_700_200_000
+        for mid in range(1, 6):
+            is_owner = mid == 5
+            text = (
+                "Привет @peer_nick и <тег>"
+                if is_owner else f"Текст {mid} @peer_nick"
+            )
+            await self.db.upsert_message(app.ParsedMessage(
+                chat_id=CHAT_ID, message_id=mid,
+                sender_id=OWNER_ID if is_owner else CHAT_ID,
+                sender_name="Владелец Аккаунта" if is_owner else "Иван Секретный",
+                msg_type="text", text=text, file_id=None,
+                business_connection_id=CONN_ID, is_owner=is_owner,
+                reply_to_message_id=None, timestamp=base + mid,
+            ))
+        await self.db.upsert_message(app.ParsedMessage(
+            chat_id=CHAT_ID, message_id=6, sender_id=CHAT_ID,
+            sender_name="Иван Секретный", msg_type="photo",
+            text="фото @peer_nick", file_id="photo_big",
+            business_connection_id=CONN_ID, is_owner=False,
+            reply_to_message_id=None, timestamp=base + 6,
+        ))
+
+        group_id = -1004352981142
+        service = app.BusinessLogger(
+            self.bot, self.db, OWNER_ID, bot_username="test_bot",
+            log_channel_id=group_id,
+        )
+
+        def group_cb(data, user_id=OWNER_ID):
+            return SimpleNamespace(
+                data=data,
+                from_user=SimpleNamespace(id=user_id),
+                message=SimpleNamespace(
+                    chat=SimpleNamespace(id=group_id), message_id=555
+                ),
+                answer=AsyncMock(),
+            )
+
+        # Non-owner cannot open chats or copy messages.
+        cb = group_cb(f"lc:o:{OWNER_ID}:{CHAT_ID}", user_id=333)
+        await service.handle_log_callback(cb)
+        cb.answer.assert_awaited_once_with("Недоступно.", show_alert=True)
+        self.bot.send_message.assert_not_awaited()
+
+        # Owner opens the chat: a new silent viewer message is posted.
+        cb = group_cb(f"lc:o:{OWNER_ID}:{CHAT_ID}")
+        await service.handle_log_callback(cb)
+        call = self.bot.send_message.await_args
+        self.assertEqual(call.kwargs["chat_id"], group_id)
+        self.assertTrue(call.kwargs["disable_notification"])
+        viewer = call.kwargs["text"]
+        self.assertIn("💬 <b>Переписка</b>", viewer)
+        self.assertIn("Владелец Аккаунта · <code>@owner_nick</code>", viewer)
+        self.assertIn("Иван Секретный · <code>@peer_nick</code>", viewer)
+        self.assertIn("страница 1/2", viewer)
+        self.assertIn("1. <b>👥 Собеседник</b>", viewer)
+        self.assertIn("2. <b>🔌 Владелец</b>", viewer)
+        self.assertIn("Привет @\u200bpeer_nick", viewer)
+        self.assertNotIn("Привет @peer_nick", viewer)
+        kb = call.kwargs["reply_markup"].inline_keyboard
+        callbacks = [btn.callback_data for row in kb for btn in row]
+        self.assertEqual(callbacks[:3], [
+            f"lc:c:{OWNER_ID}:{CHAT_ID}:6:0",
+            f"lc:c:{OWNER_ID}:{CHAT_ID}:5:0",
+            f"lc:c:{OWNER_ID}:{CHAT_ID}:4:0",
+        ])
+        self.assertIn(f"lc:v:{OWNER_ID}:{CHAT_ID}:1", callbacks)
+        self.assertIn("lc:l:0", callbacks)
+        self.assertIn("lc:close", callbacks)
+        self.bot.send_message.reset_mock()
+
+        # Older page edits the viewer in place.
+        cb = group_cb(f"lc:v:{OWNER_ID}:{CHAT_ID}:1")
+        await service.handle_log_callback(cb)
+        edit = self.bot.edit_message_text.await_args.kwargs
+        self.assertEqual(edit["chat_id"], group_id)
+        self.assertEqual(edit["message_id"], 555)
+        self.assertIn("страница 2/2", edit["text"])
+        self.assertIn("4. <b>👥 Собеседник</b>", edit["text"])
+        self.assertIn("6. <b>👥 Собеседник</b>", edit["text"])
+        kb = edit["reply_markup"].inline_keyboard
+        callbacks = [btn.callback_data for row in kb for btn in row]
+        self.assertIn(f"lc:v:{OWNER_ID}:{CHAT_ID}:0", callbacks)
+        self.assertIn(f"lc:c:{OWNER_ID}:{CHAT_ID}:1:1", callbacks)
+        self.bot.edit_message_text.reset_mock()
+
+        # If editing fails, a new silent viewer message is sent.
+        self.bot.edit_message_text.side_effect = RuntimeError("message is too old")
+        await service.handle_log_callback(group_cb(f"lc:v:{OWNER_ID}:{CHAT_ID}:1"))
+        call = self.bot.send_message.await_args
+        self.assertEqual(call.kwargs["chat_id"], group_id)
+        self.assertTrue(call.kwargs["disable_notification"])
+        self.assertIn("страница 2/2", call.kwargs["text"])
+        self.bot.edit_message_text.side_effect = None
+        self.bot.send_message.reset_mock()
+
+        # Copy saved text message: silent, mentions neutralized, buttons kept.
+        cb = group_cb(f"lc:c:{OWNER_ID}:{CHAT_ID}:5:0")
+        await service.handle_log_callback(cb)
+        call = self.bot.send_message.await_args
+        self.assertEqual(call.kwargs["chat_id"], group_id)
+        self.assertTrue(call.kwargs["disable_notification"])
+        copied = call.kwargs["text"]
+        self.assertIn("📋 <b>Из сохранённых сообщений</b>", copied)
+        self.assertIn("Привет @\u200bpeer_nick и &lt;тег&gt;", copied)
+        self.assertNotIn("Привет @peer_nick", copied)
+        kb = call.kwargs["reply_markup"].inline_keyboard
+        callbacks = [btn.callback_data for row in kb for btn in row]
+        self.assertEqual(callbacks, [f"lc:o:{OWNER_ID}:{CHAT_ID}", "lc:l:0"])
+        cb.answer.assert_awaited_once_with("✅ Скопировано")
+        self.bot.send_message.reset_mock()
+
+        # Copy saved media message via send_photo (silent + neutralized cap).
+        cb = group_cb(f"lc:c:{OWNER_ID}:{CHAT_ID}:6:0")
+        await service.handle_log_callback(cb)
+        photo_call = self.bot.send_photo.await_args
+        self.assertEqual(photo_call.kwargs["chat_id"], group_id)
+        self.assertEqual(photo_call.kwargs["photo"], "photo_big")
+        self.assertTrue(photo_call.kwargs["disable_notification"])
+        self.assertIn("Из сохранённых сообщений", photo_call.kwargs["caption"])
+        self.assertIn("фото @\u200bpeer_nick", photo_call.kwargs["caption"])
+        self.assertIn("reply_markup", photo_call.kwargs)
+        cb.answer.assert_awaited_once_with("✅ Скопировано")
+        self.bot.send_photo.reset_mock()
+
+        # Not found / stale buttons return clear alerts.
+        cb = group_cb(f"lc:c:{OWNER_ID}:{CHAT_ID}:999:0")
+        await service.handle_log_callback(cb)
+        self.assertTrue(cb.answer.await_args.kwargs.get("show_alert"))
+        self.assertIn("не найдено", cb.answer.await_args.args[0])
+        cb = group_cb(f"lc:o:{OWNER_ID}:999")
+        await service.handle_log_callback(cb)
+        self.assertTrue(cb.answer.await_args.kwargs.get("show_alert"))
+        self.assertIn("не найден", cb.answer.await_args.args[0])
+
+        # Copy send failure is reported to the owner.
+        self.bot.send_message.reset_mock()
+        self.bot.send_message.side_effect = RuntimeError("no access")
+        cb = group_cb(f"lc:c:{OWNER_ID}:{CHAT_ID}:5:0")
+        await service.handle_log_callback(cb)
+        self.assertTrue(cb.answer.await_args.kwargs.get("show_alert"))
+        self.assertIn("Не удалось", cb.answer.await_args.args[0])
+        self.bot.send_message.side_effect = None
 
 
 if __name__ == "__main__":

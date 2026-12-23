@@ -94,6 +94,9 @@ REFERRAL_BONUS_DAYS = 1
 NEW_USER_TRIAL_DAYS = 7
 OWNER_CHATS_PAGE_SIZE = 6
 OWNER_CHAT_MESSAGES_PAGE_SIZE = 5
+# Log-channel viewer (supergroup): compact pages so buttons stay readable.
+LOG_CHATS_PAGE_SIZE = 6
+LOG_CHAT_MESSAGES_PAGE_SIZE = 3
 # Subscription expiry reminder: notify once when at most 1 day is left.
 EXPIRY_REMINDER_WINDOW = 24 * 60 * 60
 # How often background jobs (expiry reminders, retention) wake up.
@@ -301,6 +304,39 @@ class ParsedMessage:
     is_owner: bool
     reply_to_message_id: int | None
     timestamp: int
+    sender_username: str = ""
+    chat_name: str = ""
+    chat_username: str = ""
+
+
+def _clean_username(value: Any) -> str:
+    """Normalise a Telegram username: no ``@``, no spaces, max 64 chars."""
+    return str(value or "").strip().lstrip("@").strip()[:64]
+
+
+def extract_sender_username(message: Message) -> str:
+    """Return the sender's username without ``@`` (empty when unavailable)."""
+    user = getattr(message, "from_user", None)
+    if user is not None:
+        return _clean_username(getattr(user, "username", ""))
+    sender_chat = getattr(message, "sender_chat", None)
+    if sender_chat is not None:
+        return _clean_username(getattr(sender_chat, "username", ""))
+    return ""
+
+
+def extract_chat_meta(message: Message) -> tuple[str, str]:
+    """Return ``(display_name, username)`` for the peer chat of a message."""
+    chat = getattr(message, "chat", None)
+    if chat is None:
+        return "", ""
+    username = _clean_username(getattr(chat, "username", ""))
+    title = str(getattr(chat, "title", None) or "").strip()
+    first_name = str(getattr(chat, "first_name", None) or "").strip()
+    last_name = str(getattr(chat, "last_name", None) or "").strip()
+    full_name = f"{first_name} {last_name}".strip()
+    name = (title or full_name or username or "").strip()
+    return name[:128], username
 
 
 def extract_content(message: Message) -> tuple[str, str | None, str]:
@@ -370,6 +406,8 @@ def extract_sender(message: Message, owner_id: int) -> tuple[int, str, bool]:
 def parse_message(message: Message, owner_id: int) -> ParsedMessage:
     msg_type, file_id, text = extract_content(message)
     sender_id, sender_name, is_owner = extract_sender(message, owner_id)
+    sender_username = extract_sender_username(message)
+    chat_name, chat_username = extract_chat_meta(message)
     reply = message.reply_to_message
     return ParsedMessage(
         chat_id=message.chat.id,
@@ -383,6 +421,9 @@ def parse_message(message: Message, owner_id: int) -> ParsedMessage:
         is_owner=is_owner,
         reply_to_message_id=reply.message_id if reply is not None else None,
         timestamp=int(time.time()),
+        sender_username=sender_username,
+        chat_name=chat_name,
+        chat_username=chat_username,
     )
 
 
@@ -1283,24 +1324,465 @@ def format_subscription_expiring(
     )
 
 
-def format_channel_message_header(record: ParsedMessage, owner_user: int) -> str:
+def _caption_body_limit(header: str, *, max_caption: int = 1000) -> int:
+    """How many escaped body characters still fit into a media caption."""
+    return max(80, max_caption - len(header) - 2)
+
+
+def neutralize_mentions(text: str | None) -> str:
+    """Break ``@username`` mentions in copied bodies without visible changes.
+
+    A zero-width space after ``@`` prevents Telegram from turning the text
+    into a mention that could notify the peer when posted to the group.
+    """
+    return (text or "").replace("@", "@\u200b")
+
+
+def format_profile_inline(
+    user_id: int,
+    *,
+    username: str = "",
+    full_name: str = "",
+    fallback_name: str = "",
+    name_limit: int = 40,
+) -> str:
+    """Format a compact HTML profile line without triggering mentions.
+
+    Example: ``Иван Петров · <code>@ivan</code> · <code>222</code>``.
+    The username is wrapped in ``<code>`` so Telegram does not create a
+    clickable mention/link to the user.
+    """
+    username = _clean_username(username)
+    full_name = str(full_name or "").strip()
+    fallback_name = str(fallback_name or "").strip()
+    if username and full_name.lstrip("@") == username:
+        full_name = ""
+    if username and fallback_name.lstrip("@") == username:
+        fallback_name = ""
+    name = full_name or fallback_name
+    parts: list[str] = []
+    if name:
+        parts.append(escape_clip(name, name_limit))
+    if username:
+        parts.append(f"<code>@{escape_clip(username, 64)}</code>")
+    if user_id:
+        parts.append(f"<code>{int(user_id)}</code>")
+    return " · ".join(parts) if parts else "—"
+
+
+def parsed_from_row(row: dict[str, Any], owner_id: int) -> ParsedMessage:
+    """Rebuild a :class:`ParsedMessage` from a stored ``messages`` row."""
+    sender_id = int(row.get("sender_id") or 0)
+    is_owner = bool(row.get("is_owner")) or (
+        bool(sender_id) and sender_id == int(owner_id)
+    )
+    timestamp = int(row.get("created_at") or row.get("updated_at") or 0)
+    return ParsedMessage(
+        chat_id=int(row.get("chat_id") or 0),
+        message_id=int(row.get("message_id") or 0),
+        sender_id=sender_id,
+        sender_name=str(row.get("sender_name") or ""),
+        msg_type=str(row.get("msg_type") or OTHER_TYPE),
+        text=str(row.get("text") or ""),
+        file_id=str(row["file_id"]) if row.get("file_id") else None,
+        business_connection_id=(
+            str(row["business_connection_id"])
+            if row.get("business_connection_id")
+            else None
+        ),
+        is_owner=is_owner,
+        reply_to_message_id=(
+            int(row["reply_to_message_id"])
+            if row.get("reply_to_message_id") is not None
+            else None
+        ),
+        timestamp=timestamp,
+    )
+
+
+def format_channel_message_header(
+    record: ParsedMessage,
+    owner_user: int,
+    *,
+    owner_profile: dict[str, Any] | None = None,
+    peer_profile: dict[str, Any] | None = None,
+) -> str:
     """Header attached to every business message copied to the log channel."""
     direction = (
-        "📤 <b>Исходящее</b> · владелец"
+        "📤 <b>Исходящее</b>"
         if record.is_owner
         else "📩 <b>Входящее</b>"
     )
-    sender = escape_clip(record.sender_name or "—", 80)
-    sender_id = f" · <code>{record.sender_id}</code>" if record.sender_id else ""
+    owner_p = owner_profile or {}
+    peer_p = peer_profile or {}
+
+    owner_username = _clean_username(owner_p.get("username")) or (
+        record.sender_username if record.is_owner else ""
+    )
+    owner_full_name = str(owner_p.get("full_name") or "").strip()
+    if not owner_full_name and record.is_owner and not record.sender_name.startswith("@"):
+        owner_full_name = record.sender_name
+    owner_line = format_profile_inline(
+        owner_user,
+        username=owner_username,
+        full_name=owner_full_name,
+        fallback_name=record.sender_name if record.is_owner else "",
+        name_limit=40,
+    )
+
+    peer_username = _clean_username(peer_p.get("username")) or record.chat_username
+    if not peer_username and not record.is_owner:
+        peer_username = record.sender_username
+    if peer_p.get("full_name"):
+        peer_full_name = str(peer_p.get("full_name") or "").strip()
+    elif record.is_owner:
+        peer_full_name = record.chat_name
+    elif record.sender_name and not record.sender_name.startswith("@"):
+        peer_full_name = record.sender_name
+    else:
+        peer_full_name = record.chat_name
+    peer_fallback = "" if record.is_owner else record.sender_name
+    peer_line = format_profile_inline(
+        record.chat_id,
+        username=peer_username,
+        full_name=peer_full_name,
+        fallback_name=peer_fallback,
+        name_limit=40,
+    )
+
+    sender_full_name = (
+        record.sender_name
+        if record.sender_name and not record.sender_name.startswith("@")
+        else ""
+    )
+    sender_line = format_profile_inline(
+        record.sender_id or record.chat_id,
+        username=record.sender_username,
+        full_name=sender_full_name,
+        fallback_name=record.sender_name or "—",
+        name_limit=40,
+    )
+
     lines = [
         f"{direction} · {format_msk_short(record.timestamp)}",
-        f"👤 От: {sender}{sender_id}",
+        f"🔌 Владелец: {owner_line}",
+        f"👥 Собеседник: {peer_line}",
+        f"✍️ Написал: {sender_line}",
         f"💬 Чат: <code>{record.chat_id}</code> · сообщение <code>{record.message_id}</code>",
-        f"🔌 Владелец: <code>{owner_user}</code>",
     ]
     if record.reply_to_message_id:
         lines.append(f"↪️ Ответ на: <code>{record.reply_to_message_id}</code>")
     return "\n".join(lines)
+
+
+def format_saved_message_header(
+    record: ParsedMessage,
+    owner_user: int,
+    *,
+    owner_profile: dict[str, Any] | None = None,
+    peer_profile: dict[str, Any] | None = None,
+) -> str:
+    """Header for a saved message copied from the viewer into the group."""
+    base = format_channel_message_header(
+        record,
+        owner_user,
+        owner_profile=owner_profile,
+        peer_profile=peer_profile,
+    )
+    return "📋 <b>Из сохранённых сообщений</b>\n" + base
+
+
+def parse_log_list_payload(payload: str | None) -> int | None:
+    """Parse ``lc:l:<page>`` into a page number."""
+    parts = (payload or "").split(":")
+    if len(parts) == 3 and parts[0] == "lc" and parts[1] == "l":
+        if parts[2].isascii() and parts[2].isdigit():
+            return int(parts[2])
+    return None
+
+
+def _parse_signed_int_part(value: str) -> int | None:
+    text = (value or "").strip()
+    if not text:
+        return None
+    digits = text[1:] if text[0] == "-" else text
+    if not digits or not digits.isascii() or not digits.isdigit():
+        return None
+    return int(text)
+
+
+def parse_log_open_payload(payload: str | None) -> tuple[int, int] | None:
+    """Parse ``lc:o:<owner_id>:<chat_id>`` into owner and chat IDs."""
+    parts = (payload or "").split(":")
+    if len(parts) != 4 or parts[0] != "lc" or parts[1] != "o":
+        return None
+    owner_id = _parse_signed_int_part(parts[2])
+    chat_id = _parse_signed_int_part(parts[3])
+    if owner_id is None or chat_id is None:
+        return None
+    return owner_id, chat_id
+
+
+def parse_log_view_payload(payload: str | None) -> tuple[int, int, int] | None:
+    """Parse ``lc:v:<owner_id>:<chat_id>:<page>``."""
+    parts = (payload or "").split(":")
+    if len(parts) != 5 or parts[0] != "lc" or parts[1] != "v":
+        return None
+    owner_id = _parse_signed_int_part(parts[2])
+    chat_id = _parse_signed_int_part(parts[3])
+    if owner_id is None or chat_id is None:
+        return None
+    if not (parts[4].isascii() and parts[4].isdigit()):
+        return None
+    return owner_id, chat_id, int(parts[4])
+
+
+def parse_log_copy_payload(
+    payload: str | None,
+) -> tuple[int, int, int, int] | None:
+    """Parse ``lc:c:<owner_id>:<chat_id>:<message_id>:<page>``."""
+    parts = (payload or "").split(":")
+    if len(parts) != 6 or parts[0] != "lc" or parts[1] != "c":
+        return None
+    owner_id = _parse_signed_int_part(parts[2])
+    chat_id = _parse_signed_int_part(parts[3])
+    message_id = _parse_signed_int_part(parts[4])
+    if owner_id is None or chat_id is None or message_id is None:
+        return None
+    if not (parts[5].isascii() and parts[5].isdigit()):
+        return None
+    return owner_id, chat_id, message_id, int(parts[5])
+
+
+def build_log_record_keyboard(
+    owner_id: int, chat_id: int
+) -> InlineKeyboardMarkup:
+    """Buttons attached to every log-channel post and copied message."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="💬 Переписка",
+                    callback_data=f"lc:o:{int(owner_id)}:{int(chat_id)}",
+                ),
+                InlineKeyboardButton(
+                    text="🗂 Все чаты",
+                    callback_data="lc:l:0",
+                ),
+            ]
+        ]
+    )
+
+
+def _log_chat_button_label(chat: dict[str, Any]) -> str:
+    peer_name = str(chat.get("peer_name") or "").strip()
+    peer_username = str(chat.get("peer_username") or "").strip()
+    if not peer_name and peer_username:
+        peer_name = f"@{peer_username}"
+    if not peer_name:
+        peer_name = f"Чат {int(chat.get('chat_id') or 0)}"
+    count = int(chat.get("message_count") or 0)
+    label = f"💬 {peer_name} · {count}"
+    return label if len(label) <= 64 else label[:63] + "…"
+
+
+def format_log_chats_list(
+    chats: Sequence[dict[str, Any]],
+    *,
+    total_chats: int,
+    page: int,
+    total_pages: int,
+) -> str:
+    if not chats:
+        return (
+            "🗂 <b>Все переписки</b>\n\n"
+            "Сохранённых переписок пока нет.\n"
+            "Они появятся здесь, как только бот получит сообщения из подключённого Telegram Business."
+        )
+    lines = [
+        "🗂 <b>Все переписки</b>",
+        "",
+        f"Всего чатов: <b>{total_chats}</b> · страница {page + 1}/{total_pages}",
+        "Нажмите на чат, чтобы открыть переписку и скопировать сообщение:",
+        "",
+    ]
+    start = page * LOG_CHATS_PAGE_SIZE
+    for index, chat in enumerate(chats, start=start + 1):
+        owner_id = int(chat.get("owner_id") or 0)
+        chat_id = int(chat["chat_id"])
+        owner_line = format_profile_inline(
+            owner_id,
+            username=str(chat.get("owner_username") or ""),
+            full_name=str(chat.get("owner_name") or ""),
+            name_limit=32,
+        )
+        peer_line = format_profile_inline(
+            chat_id,
+            username=str(chat.get("peer_username") or ""),
+            full_name=str(chat.get("peer_name") or ""),
+            fallback_name="Собеседник",
+            name_limit=32,
+        )
+        lines.append(
+            f"{index}. 👥 {peer_line}\n"
+            f"   🔌 Владелец: {owner_line}\n"
+            f"   💬 {int(chat.get('message_count') or 0)} сообщ. · "
+            f"{format_msk_short(int(chat.get('last_at') or 0))}"
+        )
+    return "\n".join(lines)
+
+
+def build_log_chats_keyboard(
+    chats: Sequence[dict[str, Any]],
+    *,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for chat in chats:
+        owner_id = int(chat.get("owner_id") or 0)
+        chat_id = int(chat["chat_id"])
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=_log_chat_button_label(chat),
+                    callback_data=f"lc:o:{owner_id}:{chat_id}",
+                )
+            ]
+        )
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton(
+                    text="⬅ Назад",
+                    callback_data=f"lc:l:{page - 1}",
+                )
+            )
+        if page + 1 < total_pages:
+            nav.append(
+                InlineKeyboardButton(
+                    text="Вперёд ➡",
+                    callback_data=f"lc:l:{page + 1}",
+                )
+            )
+        if nav:
+            rows.append(nav)
+    rows.append([InlineKeyboardButton(text="✖ Закрыть", callback_data="lc:close")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_log_chat_viewer(
+    owner_id: int,
+    chat_id: int,
+    *,
+    owner_profile: dict[str, Any] | None,
+    peer_profile: dict[str, Any] | None,
+    peer_fallback_name: str,
+    rows: Sequence[dict[str, Any]],
+    total: int,
+    page: int,
+    total_pages: int,
+) -> str:
+    owner_p = owner_profile or {}
+    peer_p = peer_profile or {}
+    owner_line = format_profile_inline(
+        owner_id,
+        username=str(owner_p.get("username") or ""),
+        full_name=str(owner_p.get("full_name") or ""),
+        name_limit=40,
+    )
+    peer_line = format_profile_inline(
+        chat_id,
+        username=str(peer_p.get("username") or ""),
+        full_name=str(peer_p.get("full_name") or ""),
+        fallback_name=peer_fallback_name or "Собеседник",
+        name_limit=40,
+    )
+    lines = [
+        "💬 <b>Переписка</b>",
+        f"🔌 Владелец: {owner_line}",
+        f"👥 Собеседник: {peer_line}",
+        f"💬 Чат: <code>{chat_id}</code> · сообщений: <b>{total}</b> · "
+        f"страница {page + 1}/{total_pages}",
+        "",
+    ]
+    if not rows:
+        lines.append("В этом чате пока нет сохранённых сообщений.")
+        return "\n".join(lines)
+    start = page * LOG_CHAT_MESSAGES_PAGE_SIZE
+    for index, row in enumerate(rows, start=start + 1):
+        sender_id = int(row.get("sender_id") or 0)
+        is_owner = bool(row.get("is_owner")) or sender_id == owner_id
+        who = "🔌 Владелец" if is_owner else "👥 Собеседник"
+        when = format_msk_short(int(row.get("created_at") or row.get("updated_at") or 0))
+        deleted_mark = " · 🗑 удалено" if row.get("is_deleted") else ""
+        msg_type = str(row.get("msg_type") or OTHER_TYPE)
+        content = display_content(
+            msg_type,
+            row.get("text") if isinstance(row.get("text"), str) else None,
+        )
+        lines.append(
+            f"{index}. <b>{who}</b> · {when}{deleted_mark}\n"
+            f"{escape_clip(neutralize_mentions(content), 300)}"
+        )
+    lines.append("")
+    lines.append(
+        "Нажмите «📋 Скопировать №N», чтобы отправить сообщение в текущий чат "
+        "без уведомления собеседника."
+    )
+    return "\n".join(lines)
+
+
+def build_log_chat_viewer_keyboard(
+    owner_id: int,
+    chat_id: int,
+    rows: Sequence[dict[str, Any]],
+    *,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    start = page * LOG_CHAT_MESSAGES_PAGE_SIZE
+    for index, row in enumerate(rows, start=start + 1):
+        message_id = int(row.get("message_id") or 0)
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"📋 Скопировать №{index}",
+                    callback_data=(
+                        f"lc:c:{int(owner_id)}:{int(chat_id)}:{message_id}:{page}"
+                    ),
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton(
+                text="⬅ Новее",
+                callback_data=f"lc:v:{int(owner_id)}:{int(chat_id)}:{page - 1}",
+            )
+        )
+    if page + 1 < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="Старее ➡",
+                callback_data=f"lc:v:{int(owner_id)}:{int(chat_id)}:{page + 1}",
+            )
+        )
+    if nav:
+        kb_rows.append(nav)
+    kb_rows.append(
+        [
+            InlineKeyboardButton(
+                text="🗂 Все чаты",
+                callback_data="lc:l:0",
+            ),
+            InlineKeyboardButton(text="✖ Закрыть", callback_data="lc:close"),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=kb_rows)
 
 
 def format_admin_stats(stats: dict[str, Any]) -> str:
@@ -1744,6 +2226,13 @@ CREATE TABLE IF NOT EXISTS promo_redemptions (
     redeemed_at INTEGER NOT NULL,
     PRIMARY KEY (code, user_id)
 );
+
+CREATE TABLE IF NOT EXISTS profiles (
+    user_id INTEGER PRIMARY KEY,
+    username TEXT NOT NULL DEFAULT '',
+    full_name TEXT NOT NULL DEFAULT '',
+    updated_at INTEGER NOT NULL
+);
 """
 
 
@@ -2088,6 +2577,18 @@ class Database:
                 "ALTER TABLE users ADD COLUMN full_name TEXT NOT NULL DEFAULT ''"
             )
 
+        # Profiles created before the profiles table existed: seed them from
+        # bot users once. INSERT OR IGNORE keeps fresher profile data intact.
+        await self._conn.execute(
+            """
+            INSERT OR IGNORE INTO profiles (user_id, username, full_name, updated_at)
+            SELECT user_id, username, full_name, ?
+            FROM users
+            WHERE username != '' OR full_name != ''
+            """,
+            (int(time.time()),),
+        )
+
     async def close(self) -> None:
         if self._conn is not None:
             await self._conn.close()
@@ -2129,6 +2630,94 @@ class Database:
             ),
         )
         await self.conn.commit()
+
+    async def upsert_profile(
+        self,
+        user_id: int,
+        *,
+        username: str | None = None,
+        full_name: str | None = None,
+        now: int | None = None,
+        update_full_name: bool = True,
+    ) -> None:
+        """Remember a Telegram user's username and display name.
+
+        Empty values never overwrite already stored non-empty values, so a
+        later message without a username (or a deleted username) does not
+        erase useful profile data. One compact row per unique user is kept.
+        ``update_full_name=False`` keeps an existing non-empty full name
+        (used for outgoing messages where only the chat title is known).
+        """
+        if not user_id:
+            return
+        clean_username = _clean_username(username)
+        clean_full_name = str(full_name or "").strip()[:128]
+        if not clean_username and not clean_full_name:
+            return
+        timestamp = int(time.time()) if now is None else now
+        await self.conn.execute(
+            """
+            INSERT INTO profiles (user_id, username, full_name, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = CASE
+                    WHEN excluded.username != '' THEN excluded.username
+                    ELSE profiles.username
+                END,
+                full_name = CASE
+                    WHEN excluded.full_name = '' THEN profiles.full_name
+                    WHEN ? = 0 AND profiles.full_name != '' THEN profiles.full_name
+                    ELSE excluded.full_name
+                END,
+                updated_at = excluded.updated_at
+            """,
+            (
+                int(user_id),
+                clean_username,
+                clean_full_name,
+                timestamp,
+                1 if update_full_name else 0,
+            ),
+        )
+        await self.conn.commit()
+
+    async def get_profile(self, user_id: int) -> dict[str, Any] | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM profiles WHERE user_id = ?", (int(user_id),)
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        if row is not None:
+            return dict(row)
+        # Fall back to the bot users table for owners/users created before
+        # profiles existed (e.g. when the migration backfill did not run).
+        cursor = await self.conn.execute(
+            "SELECT username, full_name FROM users WHERE user_id = ?",
+            (int(user_id),),
+        )
+        user_row = await cursor.fetchone()
+        await cursor.close()
+        if user_row is None:
+            return None
+        username = str(user_row["username"] or "")
+        full_name = str(user_row["full_name"] or "")
+        if not username and not full_name:
+            return None
+        return {
+            "user_id": int(user_id),
+            "username": username,
+            "full_name": full_name,
+            "updated_at": 0,
+        }
+
+    async def get_business_owners(self) -> list[int]:
+        """Return distinct owner IDs that have a saved business connection."""
+        cursor = await self.conn.execute(
+            "SELECT DISTINCT user_id FROM business_connections ORDER BY user_id ASC"
+        )
+        rows = await cursor.fetchall()
+        await cursor.close()
+        return [int(row[0]) for row in rows]
 
     async def get_message(self, chat_id: int, message_id: int) -> dict[str, Any] | None:
         cursor = await self.conn.execute(
@@ -2253,6 +2842,44 @@ class Database:
             await self.conn.commit()
         return deleted
 
+    async def get_owner_chat_peer_name(self, user_id: int, chat_id: int) -> str:
+        """Latest non-empty incoming sender name for an owner's chat."""
+        connection_ids = await self.get_owner_connection_ids(user_id)
+        if not connection_ids:
+            return ""
+        placeholders = ",".join("?" for _ in connection_ids)
+        cursor = await self.conn.execute(
+            f"""
+            SELECT sender_name FROM messages
+            WHERE chat_id = ?
+              AND business_connection_id IN ({placeholders})
+              AND is_owner = 0
+              AND sender_name != ''
+            ORDER BY updated_at DESC, message_id DESC
+            LIMIT 1
+            """,
+            (int(chat_id), *connection_ids),
+        )
+        peer = await cursor.fetchone()
+        await cursor.close()
+        return str(peer["sender_name"]) if peer is not None else ""
+
+    async def _fill_chat_profiles(self, chat: dict[str, Any]) -> None:
+        """Attach owner/peer profile fields to a chat summary dict."""
+        owner_id = int(chat.get("owner_id") or 0)
+        chat_id = int(chat.get("chat_id") or 0)
+        owner_profile = await self.get_profile(owner_id) if owner_id else None
+        peer_profile = await self.get_profile(chat_id) if chat_id else None
+        owner_p = owner_profile or {}
+        peer_p = peer_profile or {}
+        peer_name = str(peer_p.get("full_name") or "").strip()
+        if not peer_name:
+            peer_name = await self.get_owner_chat_peer_name(owner_id, chat_id)
+        chat["owner_name"] = str(owner_p.get("full_name") or "").strip()
+        chat["owner_username"] = _clean_username(owner_p.get("username"))
+        chat["peer_name"] = peer_name
+        chat["peer_username"] = _clean_username(peer_p.get("username"))
+
     async def get_owner_chats(self, user_id: int) -> list[dict[str, Any]]:
         """List chats saved for all business connections of an owner."""
         connection_ids = await self.get_owner_connection_ids(user_id)
@@ -2275,22 +2902,69 @@ class Database:
         chats = [dict(row) for row in await cursor.fetchall()]
         await cursor.close()
         for chat in chats:
-            cursor = await self.conn.execute(
-                f"""
-                SELECT sender_name FROM messages
-                WHERE chat_id = ?
-                  AND business_connection_id IN ({placeholders})
-                  AND is_owner = 0
-                  AND sender_name != ''
-                ORDER BY updated_at DESC, message_id DESC
-                LIMIT 1
-                """,
-                (int(chat["chat_id"]), *connection_ids),
-            )
-            peer = await cursor.fetchone()
-            await cursor.close()
-            chat["peer_name"] = str(peer["sender_name"]) if peer is not None else ""
+            chat["owner_id"] = int(user_id)
+            await self._fill_chat_profiles(chat)
         return chats
+
+    async def get_log_chats(
+        self, *, limit: int, offset: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        """List chats across all business owners, newest first."""
+        cursor = await self.conn.execute(
+            """
+            SELECT
+                bc.user_id AS owner_id,
+                m.chat_id AS chat_id,
+                COUNT(*) AS message_count,
+                MAX(m.updated_at) AS last_at
+            FROM messages m
+            JOIN business_connections bc
+              ON bc.connection_id = m.business_connection_id
+            GROUP BY bc.user_id, m.chat_id
+            ORDER BY last_at DESC, m.chat_id ASC
+            LIMIT ? OFFSET ?
+            """,
+            (int(limit), int(offset)),
+        )
+        chats = [dict(row) for row in await cursor.fetchall()]
+        await cursor.close()
+        cursor = await self.conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM (
+                SELECT 1
+                FROM messages m
+                JOIN business_connections bc
+                  ON bc.connection_id = m.business_connection_id
+                GROUP BY bc.user_id, m.chat_id
+            )
+            """
+        )
+        count_row = await cursor.fetchone()
+        await cursor.close()
+        total = int(count_row["cnt"]) if count_row is not None else 0
+        for chat in chats:
+            await self._fill_chat_profiles(chat)
+        return chats, total
+
+    async def get_owner_chat_message(
+        self, user_id: int, chat_id: int, message_id: int
+    ) -> dict[str, Any] | None:
+        """Return one saved message of an owner's chat (used for copying)."""
+        connection_ids = await self.get_owner_connection_ids(user_id)
+        if not connection_ids:
+            return None
+        placeholders = ",".join("?" for _ in connection_ids)
+        cursor = await self.conn.execute(
+            f"""
+            SELECT * FROM messages
+            WHERE chat_id = ? AND message_id = ?
+              AND business_connection_id IN ({placeholders})
+            """,
+            (int(chat_id), int(message_id), *connection_ids),
+        )
+        row = await cursor.fetchone()
+        await cursor.close()
+        return dict(row) if row is not None else None
 
     async def get_owner_chat_messages_page(
         self,
@@ -2795,6 +3469,7 @@ class Database:
         "payments",
         "promo_codes",
         "promo_redemptions",
+        "profiles",
     )
 
     async def export_backup(self) -> dict[str, Any]:
@@ -3080,6 +3755,7 @@ class BusinessLogger:
         self.router.message.register(self.handle_refund_command, Command("refund"))
         self.router.message.register(self.handle_promo_command, Command("promo"))
         self.router.message.register(self.handle_cancel_command, Command("cancel"))
+        self.router.message.register(self.handle_chats_command, Command("chats"))
         self.router.message.register(self.handle_admin_grant_user_id, F.text)
         self.router.pre_checkout_query.register(self.handle_pre_checkout_query)
         self.router.callback_query.register(
@@ -3095,6 +3771,9 @@ class BusinessLogger:
         )
         self.router.callback_query.register(
             self.handle_admin_callback, F.data.startswith("adm:")
+        )
+        self.router.callback_query.register(
+            self.handle_log_callback, F.data.startswith("lc:")
         )
         self.router.business_connection.register(self.handle_business_connection)
         self.router.business_message.register(self.handle_business_message)
@@ -3135,6 +3814,7 @@ class BusinessLogger:
             return self.owner_id, self.owner_id
 
         await self.db.save_connection(connection)
+        await self._remember_user_profile(connection.user)
         owner_user = connection.user.id
         owner_chat = connection.user_chat_id or owner_user
         self._owner_cache[connection_id] = (owner_user, owner_chat)
@@ -3145,6 +3825,78 @@ class BusinessLogger:
             owner_chat,
         )
         return owner_user, owner_chat
+
+    async def _remember_user_profile(self, user: Any) -> None:
+        """Best-effort profile upsert for a Telegram user object."""
+        user_id = getattr(user, "id", None)
+        if not user_id:
+            return
+        try:
+            await self.db.upsert_profile(
+                int(user_id),
+                username=getattr(user, "username", "") or "",
+                full_name=getattr(user, "full_name", "") or "",
+            )
+        except Exception:
+            logger.warning(
+                "Не удалось сохранить профиль пользователя %s", user_id, exc_info=True
+            )
+
+    async def _remember_profiles(
+        self, record: ParsedMessage, owner_user: int
+    ) -> None:
+        """Best-effort upsert of owner/peer/sender profiles for a message."""
+        try:
+            sender_full = str(record.sender_name or "").strip()
+            sender_full_name = "" if sender_full.startswith("@") else sender_full
+            if record.is_owner and owner_user:
+                await self.db.upsert_profile(
+                    owner_user,
+                    username=record.sender_username,
+                    full_name=sender_full_name,
+                )
+            peer_full_name = record.chat_name
+            peer_username = record.chat_username
+            if (
+                not record.is_owner
+                and record.sender_id
+                and record.sender_id == record.chat_id
+            ):
+                peer_full_name = sender_full_name or peer_full_name
+                peer_username = record.sender_username or peer_username
+            if record.chat_id and record.chat_id != owner_user:
+                await self.db.upsert_profile(
+                    record.chat_id,
+                    username=peer_username,
+                    full_name=peer_full_name,
+                    update_full_name=not record.is_owner,
+                )
+            if (
+                not record.is_owner
+                and record.sender_id
+                and record.sender_id != record.chat_id
+                and record.sender_id != owner_user
+            ):
+                await self.db.upsert_profile(
+                    record.sender_id,
+                    username=record.sender_username,
+                    full_name=sender_full_name,
+                )
+        except Exception:
+            logger.warning(
+                "Не удалось сохранить профили для чата %s", record.chat_id, exc_info=True
+            )
+
+    async def _safe_get_profile(self, user_id: int) -> dict[str, Any] | None:
+        if not user_id:
+            return None
+        try:
+            return await self.db.get_profile(int(user_id))
+        except Exception:
+            logger.warning(
+                "Не удалось получить профиль пользователя %s", user_id, exc_info=True
+            )
+            return None
 
     def _main_keyboard(self, user_id: int) -> InlineKeyboardMarkup:
         """Main menu with the admin button shown only to OWNER_ID."""
@@ -3218,6 +3970,7 @@ class BusinessLogger:
         chat_id: int | None = None,
         *,
         reply_markup: InlineKeyboardMarkup | None = None,
+        disable_notification: bool = False,
     ) -> bool:
         """Send an HTML message to the owner's private chat with the bot."""
         target = self.owner_id if chat_id is None else chat_id
@@ -3227,6 +3980,7 @@ class BusinessLogger:
                 text=text,
                 parse_mode=ParseMode.HTML,
                 reply_markup=reply_markup,
+                disable_notification=disable_notification,
             )
             return True
         except Exception:
@@ -3241,6 +3995,7 @@ class BusinessLogger:
         chat_id: int | None = None,
         *,
         disable_notification: bool = False,
+        reply_markup: InlineKeyboardMarkup | None = None,
     ) -> Any:
         """Send one media file (by file_id or upload) to the owner's DM.
 
@@ -3250,13 +4005,21 @@ class BusinessLogger:
         """
         target = self.owner_id if chat_id is None else chat_id
 
+        def extra_kwargs() -> dict[str, Any]:
+            kwargs: dict[str, Any] = {
+                "disable_notification": disable_notification,
+            }
+            if reply_markup is not None:
+                kwargs["reply_markup"] = reply_markup
+            return kwargs
+
         if msg_type == "photo":
             return await self.bot.send_photo(
                 chat_id=target,
                 photo=file_id,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
-                disable_notification=disable_notification,
+                **extra_kwargs(),
             )
         if msg_type == "video":
             return await self.bot.send_video(
@@ -3264,7 +4027,7 @@ class BusinessLogger:
                 video=file_id,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
-                disable_notification=disable_notification,
+                **extra_kwargs(),
             )
         if msg_type == "voice":
             return await self.bot.send_voice(
@@ -3272,7 +4035,7 @@ class BusinessLogger:
                 voice=file_id,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
-                disable_notification=disable_notification,
+                **extra_kwargs(),
             )
         if msg_type == "animation":
             return await self.bot.send_animation(
@@ -3280,7 +4043,7 @@ class BusinessLogger:
                 animation=file_id,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
-                disable_notification=disable_notification,
+                **extra_kwargs(),
             )
         if msg_type == "document":
             return await self.bot.send_document(
@@ -3288,23 +4051,43 @@ class BusinessLogger:
                 document=file_id,
                 caption=caption,
                 parse_mode=ParseMode.HTML,
-                disable_notification=disable_notification,
+                **extra_kwargs(),
             )
         if msg_type == "sticker":
             if caption:
-                await self._send_text(caption, chat_id=target)
+                await self._send_text(
+                    caption,
+                    chat_id=target,
+                    disable_notification=disable_notification,
+                    reply_markup=reply_markup,
+                )
+                return await self.bot.send_sticker(
+                    chat_id=target,
+                    sticker=file_id,
+                    disable_notification=disable_notification,
+                )
             return await self.bot.send_sticker(
                 chat_id=target,
                 sticker=file_id,
-                disable_notification=disable_notification,
+                **extra_kwargs(),
             )
         if msg_type == "video_note":
             if caption:
-                await self._send_text(caption, chat_id=target)
+                await self._send_text(
+                    caption,
+                    chat_id=target,
+                    disable_notification=disable_notification,
+                    reply_markup=reply_markup,
+                )
+                return await self.bot.send_video_note(
+                    chat_id=target,
+                    video_note=file_id,
+                    disable_notification=disable_notification,
+                )
             return await self.bot.send_video_note(
                 chat_id=target,
                 video_note=file_id,
-                disable_notification=disable_notification,
+                **extra_kwargs(),
             )
         raise ValueError(f"Неподдерживаемый тип медиа: {msg_type}")
 
@@ -3332,6 +4115,9 @@ class BusinessLogger:
         file_id: str,
         caption: str | None,
         chat_id: int | None = None,
+        *,
+        disable_notification: bool = False,
+        reply_markup: InlineKeyboardMarkup | None = None,
     ) -> bool:
         """Fallback for file_ids that Telegram refuses to reuse directly.
 
@@ -3361,7 +4147,14 @@ class BusinessLogger:
             # Stickers and video notes cannot carry captions, so the caption was
             # already sent as a separate message during the failed first attempt.
             retry_caption = None if msg_type in {"sticker", "video_note"} else caption
-            await self._send_media_file(msg_type, upload, retry_caption, chat_id=chat_id)
+            await self._send_media_file(
+                msg_type,
+                upload,
+                retry_caption,
+                chat_id=chat_id,
+                disable_notification=disable_notification,
+                reply_markup=reply_markup,
+            )
             logger.info(
                 "Медиа %s отправлено через скачивание и повторную загрузку (%s байт)",
                 msg_type,
@@ -3381,16 +4174,36 @@ class BusinessLogger:
         chat_id: int | None = None,
         missing_note: str = "Файл недоступен: отсутствует file_id.",
         failure_note: str = "Не удалось отправить файл по file_id.",
+        disable_notification: bool = False,
+        reply_markup: InlineKeyboardMarkup | None = None,
     ) -> bool:
         """Send a media file; if that is impossible, still deliver the caption."""
         target = self.owner_id if chat_id is None else chat_id
 
+        def text_kwargs() -> dict[str, Any]:
+            kwargs: dict[str, Any] = {
+                "chat_id": target,
+                "disable_notification": disable_notification,
+            }
+            if reply_markup is not None:
+                kwargs["reply_markup"] = reply_markup
+            return kwargs
+
         if not file_id:
-            await self._send_text(caption + f"\n\n⚠️ <i>{missing_note}</i>", chat_id=target)
+            await self._send_text(
+                caption + f"\n\n⚠️ <i>{missing_note}</i>", **text_kwargs()
+            )
             return False
 
         try:
-            await self._send_media_file(msg_type, file_id, caption, chat_id=target)
+            await self._send_media_file(
+                msg_type,
+                file_id,
+                caption,
+                chat_id=target,
+                disable_notification=disable_notification,
+                reply_markup=reply_markup,
+            )
             return True
         except TelegramBadRequest as exc:
             if self._should_retry_via_download(exc):
@@ -3400,14 +4213,19 @@ class BusinessLogger:
                     str(exc).split(":")[-1].strip(),
                 )
                 if await self._send_media_via_download(
-                    msg_type, file_id, caption, chat_id=target
+                    msg_type,
+                    file_id,
+                    caption,
+                    chat_id=target,
+                    disable_notification=disable_notification,
+                    reply_markup=reply_markup,
                 ):
                     return True
             logger.exception(
                 "Не удалось отправить медиа типа %s владельцу %s", msg_type, target
             )
             await self._send_text(
-                caption + f"\n\n⚠️ <i>{failure_note}</i>", chat_id=target
+                caption + f"\n\n⚠️ <i>{failure_note}</i>", **text_kwargs()
             )
             return False
         except Exception:
@@ -3415,7 +4233,7 @@ class BusinessLogger:
                 "Не удалось отправить медиа типа %s владельцу %s", msg_type, target
             )
             await self._send_text(
-                caption + f"\n\n⚠️ <i>{failure_note}</i>", chat_id=target
+                caption + f"\n\n⚠️ <i>{failure_note}</i>", **text_kwargs()
             )
             return False
 
@@ -3450,6 +4268,7 @@ class BusinessLogger:
             username=message.from_user.username,
             full_name=message.from_user.full_name,
         )
+        await self._remember_user_profile(message.from_user)
         trial_days = 0
         if is_new:
             # One-time 7-day trial for each new user. The users table row makes
@@ -3705,6 +4524,257 @@ class BusinessLogger:
             return
         if user_id in self._awaiting_promo_for:
             await self._redeem_promo_code(user_id, message.text)
+
+    async def handle_chats_command(self, message: Message) -> None:
+        """/chats — owner-only saved chats list for the DM or log supergroup."""
+        if message.from_user is None or message.from_user.id != self.owner_id:
+            return
+        chat_id = message.chat.id
+        allowed = {self.owner_id}
+        if self.log_channel_id is not None:
+            allowed.add(self.log_channel_id)
+        if chat_id not in allowed:
+            return
+        self._reset_awaiting_state(self.owner_id)
+        await self._send_log_chats_page(chat_id, 0)
+
+    async def _load_log_chats_page(
+        self, page: int
+    ) -> tuple[list[dict[str, Any]], int, int, int]:
+        page = max(0, int(page))
+        chats, total = await self.db.get_log_chats(
+            limit=LOG_CHATS_PAGE_SIZE,
+            offset=page * LOG_CHATS_PAGE_SIZE,
+        )
+        total_pages = max(
+            1, (total + LOG_CHATS_PAGE_SIZE - 1) // LOG_CHATS_PAGE_SIZE
+        )
+        if page >= total_pages:
+            page = total_pages - 1
+            chats, total = await self.db.get_log_chats(
+                limit=LOG_CHATS_PAGE_SIZE,
+                offset=page * LOG_CHATS_PAGE_SIZE,
+            )
+        return chats, total, page, total_pages
+
+    async def _send_log_chats_page(self, chat_id: int, page: int = 0) -> bool:
+        chats, total, page, total_pages = await self._load_log_chats_page(page)
+        return await self._send_text(
+            format_log_chats_list(
+                chats,
+                total_chats=total,
+                page=page,
+                total_pages=total_pages,
+            ),
+            chat_id=chat_id,
+            reply_markup=build_log_chats_keyboard(
+                chats, page=page, total_pages=total_pages
+            ),
+            disable_notification=True,
+        )
+
+    async def _build_log_viewer(
+        self, owner_id: int, chat_id: int, page: int = 0
+    ) -> tuple[str, InlineKeyboardMarkup] | None:
+        page = max(0, int(page))
+        rows, total = await self.db.get_owner_chat_messages_page(
+            owner_id,
+            chat_id,
+            limit=LOG_CHAT_MESSAGES_PAGE_SIZE,
+            offset=page * LOG_CHAT_MESSAGES_PAGE_SIZE,
+        )
+        if total == 0:
+            return None
+        total_pages = max(
+            1,
+            (total + LOG_CHAT_MESSAGES_PAGE_SIZE - 1)
+            // LOG_CHAT_MESSAGES_PAGE_SIZE,
+        )
+        if page >= total_pages:
+            page = total_pages - 1
+            rows, total = await self.db.get_owner_chat_messages_page(
+                owner_id,
+                chat_id,
+                limit=LOG_CHAT_MESSAGES_PAGE_SIZE,
+                offset=page * LOG_CHAT_MESSAGES_PAGE_SIZE,
+            )
+        owner_profile = await self._safe_get_profile(owner_id)
+        peer_profile = await self._safe_get_profile(chat_id)
+        peer_fallback = await self.db.get_owner_chat_peer_name(owner_id, chat_id)
+        text = format_log_chat_viewer(
+            owner_id,
+            chat_id,
+            owner_profile=owner_profile,
+            peer_profile=peer_profile,
+            peer_fallback_name=peer_fallback,
+            rows=rows,
+            total=total,
+            page=page,
+            total_pages=total_pages,
+        )
+        keyboard = build_log_chat_viewer_keyboard(
+            owner_id,
+            chat_id,
+            rows,
+            page=page,
+            total_pages=total_pages,
+        )
+        return text, keyboard
+
+    @staticmethod
+    def _log_target_chat(callback: CallbackQuery) -> int:
+        message = callback.message
+        if message is not None:
+            return int(message.chat.id)
+        return int(callback.from_user.id)
+
+    async def _edit_log_message(
+        self,
+        callback: CallbackQuery,
+        text: str,
+        reply_markup: InlineKeyboardMarkup,
+    ) -> bool:
+        message = callback.message
+        if message is not None:
+            try:
+                await self.bot.edit_message_text(
+                    chat_id=message.chat.id,
+                    message_id=message.message_id,
+                    text=text,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=reply_markup,
+                )
+                return True
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc).lower():
+                    return True
+                logger.warning(
+                    "Не удалось изменить сообщение лог-панели, отправляю новое"
+                )
+            except Exception:
+                logger.warning(
+                    "Не удалось изменить сообщение лог-панели, отправляю новое"
+                )
+        return await self._send_text(
+            text,
+            chat_id=self._log_target_chat(callback),
+            reply_markup=reply_markup,
+            disable_notification=True,
+        )
+
+    async def handle_log_callback(self, callback: CallbackQuery) -> None:
+        """Owner-only inline buttons in log-channel posts and viewers."""
+        if (
+            callback.from_user is None
+            or callback.from_user.id != self.owner_id
+        ):
+            await callback.answer("Недоступно.", show_alert=True)
+            return
+        self._reset_awaiting_state(callback.from_user.id)
+        data = callback.data or ""
+
+        if data == "lc:close":
+            message = callback.message
+            await callback.answer()
+            if message is not None:
+                try:
+                    await self.bot.delete_message(
+                        chat_id=message.chat.id,
+                        message_id=message.message_id,
+                    )
+                except Exception:
+                    logger.warning(
+                        "Не удалось удалить сообщение лог-панели chat=%s message=%s",
+                        message.chat.id,
+                        message.message_id,
+                    )
+            return
+
+        list_page = parse_log_list_payload(data)
+        if list_page is not None:
+            chats, total, page, total_pages = await self._load_log_chats_page(
+                list_page
+            )
+            await callback.answer()
+            await self._edit_log_message(
+                callback,
+                format_log_chats_list(
+                    chats,
+                    total_chats=total,
+                    page=page,
+                    total_pages=total_pages,
+                ),
+                build_log_chats_keyboard(
+                    chats, page=page, total_pages=total_pages
+                ),
+            )
+            return
+
+        open_payload = parse_log_open_payload(data)
+        if open_payload is not None:
+            owner_id, chat_id = open_payload
+            built = await self._build_log_viewer(owner_id, chat_id, 0)
+            if built is None:
+                await callback.answer(
+                    "Чат не найден — возможно, сообщения уже удалены.",
+                    show_alert=True,
+                )
+                return
+            await callback.answer()
+            text, keyboard = built
+            await self._send_text(
+                text,
+                chat_id=self._log_target_chat(callback),
+                reply_markup=keyboard,
+                disable_notification=True,
+            )
+            return
+
+        view_payload = parse_log_view_payload(data)
+        if view_payload is not None:
+            owner_id, chat_id, page = view_payload
+            built = await self._build_log_viewer(owner_id, chat_id, page)
+            if built is None:
+                await callback.answer(
+                    "Чат не найден — возможно, сообщения уже удалены.",
+                    show_alert=True,
+                )
+                return
+            await callback.answer()
+            text, keyboard = built
+            await self._edit_log_message(callback, text, keyboard)
+            return
+
+        copy_payload = parse_log_copy_payload(data)
+        if copy_payload is not None:
+            owner_id, chat_id, message_id, _page = copy_payload
+            target_chat = self._log_target_chat(callback)
+            row = await self.db.get_owner_chat_message(
+                owner_id, chat_id, message_id
+            )
+            if row is None:
+                await callback.answer(
+                    "Сообщение не найдено — возможно, оно уже удалено по сроку хранения.",
+                    show_alert=True,
+                )
+                return
+            ok = await self.copy_saved_message_to_chat(
+                owner_id,
+                chat_id,
+                message_id,
+                target_chat,
+                row=row,
+            )
+            if ok:
+                await callback.answer("✅ Скопировано")
+            else:
+                await callback.answer(
+                    "❌ Не удалось скопировать сообщение.",
+                    show_alert=True,
+                )
+            return
+
+        await callback.answer("Недоступно.", show_alert=True)
 
     async def _handle_admin_search_input(self, raw_text: str | None) -> None:
         self._reset_awaiting_state(self.owner_id)
@@ -4748,6 +5818,7 @@ class BusinessLogger:
     async def handle_business_connection(self, connection: BusinessConnection) -> None:
         previous = await self.db.get_connection(connection.id)
         await self.db.save_connection(connection)
+        await self._remember_user_profile(connection.user)
         owner_chat = connection.user_chat_id or connection.user.id
         self._owner_cache[connection.id] = (connection.user.id, owner_chat)
         logger.info(
@@ -4779,6 +5850,7 @@ class BusinessLogger:
         owner_user, owner_chat = await self._resolve_owner(message.business_connection_id)
         record = parse_message(message, owner_user)
         await self.db.upsert_message(record)
+        await self._remember_profiles(record, owner_user)
         if self.log_channel_id is not None:
             await self.forward_business_message_to_channel(record, owner_user)
         reply = message.reply_to_message
@@ -4809,7 +5881,12 @@ class BusinessLogger:
             await self.forward_replied_media(message, record, owner_user, owner_chat)
 
     async def forward_business_message_to_channel(
-        self, record: ParsedMessage, owner_user: int
+        self,
+        record: ParsedMessage,
+        owner_user: int,
+        *,
+        owner_profile: dict[str, Any] | None = None,
+        peer_profile: dict[str, Any] | None = None,
     ) -> bool:
         """Post a copy of a business message to the configured log channel.
 
@@ -4820,10 +5897,23 @@ class BusinessLogger:
         channel_id = self.log_channel_id
         if channel_id is None:
             return False
-        header = format_channel_message_header(record, owner_user)
+        if owner_profile is None:
+            owner_profile = await self._safe_get_profile(owner_user)
+        if peer_profile is None:
+            peer_profile = await self._safe_get_profile(record.chat_id)
+        header = format_channel_message_header(
+            record,
+            owner_user,
+            owner_profile=owner_profile,
+            peer_profile=peer_profile,
+        )
+        keyboard = build_log_record_keyboard(owner_user, record.chat_id)
         content = str(record.text or "").strip()
         if record.msg_type in MEDIA_TYPES and record.file_id:
-            caption_tail = escape_clip(content, 500) if content else ""
+            caption_tail = (
+                escape_clip(content, _caption_body_limit(header))
+                if content else ""
+            )
             caption = header + ("\n\n" + caption_tail if caption_tail else "")
             return await self.send_media_with_fallback(
                 record.msg_type,
@@ -4832,13 +5922,74 @@ class BusinessLogger:
                 chat_id=channel_id,
                 missing_note="В сообщении нет file_id.",
                 failure_note="Не удалось переслать медиа в канал.",
+                reply_markup=keyboard,
             )
         if content:
             body = escape_clip(content, 3000)
         else:
             body = f"<i>[{html.escape(record.msg_type)}]</i>"
         return await self._send_text(
-            f"{header}\n\n{body}", chat_id=channel_id
+            f"{header}\n\n{body}",
+            chat_id=channel_id,
+            reply_markup=keyboard,
+        )
+
+    async def copy_saved_message_to_chat(
+        self,
+        owner_user: int,
+        chat_id: int,
+        message_id: int,
+        target_chat_id: int,
+        *,
+        row: dict[str, Any] | None = None,
+    ) -> bool:
+        """Copy one saved message into the current chat without notification.
+
+        The bot sends a regular message (not a forward), so the peer never
+        gets a notification. ``@`` in the copied text is neutralized with a
+        zero-width space so group members are not pinged via mentions.
+        """
+        if row is None:
+            row = await self.db.get_owner_chat_message(owner_user, chat_id, message_id)
+        if row is None:
+            return False
+        record = parsed_from_row(row, owner_user)
+        owner_profile = await self._safe_get_profile(owner_user)
+        peer_profile = await self._safe_get_profile(chat_id)
+        header = format_saved_message_header(
+            record,
+            owner_user,
+            owner_profile=owner_profile,
+            peer_profile=peer_profile,
+        )
+        keyboard = build_log_record_keyboard(owner_user, chat_id)
+        content = str(record.text or "").strip()
+        safe_content = neutralize_mentions(content)
+        if record.msg_type in MEDIA_TYPES and record.file_id:
+            caption_tail = (
+                escape_clip(safe_content, _caption_body_limit(header))
+                if safe_content else ""
+            )
+            caption = header + ("\n\n" + caption_tail if caption_tail else "")
+            return await self.send_media_with_fallback(
+                record.msg_type,
+                record.file_id,
+                caption,
+                chat_id=target_chat_id,
+                missing_note="В сообщении нет file_id.",
+                failure_note="Не удалось переслать сохранённое медиа.",
+                disable_notification=True,
+                reply_markup=keyboard,
+            )
+        if safe_content:
+            body = escape_clip(safe_content, 3000)
+        else:
+            body = f"<i>[{html.escape(record.msg_type)}]</i>"
+        return await self._send_text(
+            f"{header}\n\n{body}",
+            chat_id=target_chat_id,
+            reply_markup=keyboard,
+            disable_notification=True,
         )
 
     async def forward_replied_media(
@@ -4986,6 +6137,7 @@ class BusinessLogger:
 
         # Always keep the stored copy up to date (including owner's own edits).
         await self.db.upsert_message(record)
+        await self._remember_profiles(record, owner_user)
 
         if record.is_owner:
             logger.debug(
