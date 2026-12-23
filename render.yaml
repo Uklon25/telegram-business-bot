@@ -13,6 +13,10 @@ services:
         sync: false
       - key: OWNER_ID
         sync: false
+      - key: TURSO_DATABASE_URL
+        sync: false
+      - key: TURSO_AUTH_TOKEN
+        sync: false
       - key: DB_PATH
         value: messages.db
       - key: PYTHON_VERSION

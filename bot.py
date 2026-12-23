@@ -13,7 +13,9 @@ Health check: GET http://0.0.0.0:${PORT:-8080}/  -> 200 OK
 from __future__ import annotations
 
 import asyncio
+import base64
 import html
+import json
 import logging
 import os
 import time
@@ -88,6 +90,9 @@ STARS_CURRENCY = "XTR"
 EXPIRED_NOTICE_INTERVAL = 12 * 60 * 60  # remind an expired owner at most twice a day
 BRAND_NAME = "Dialog Safe"
 REFERRAL_BONUS_DAYS = 1
+NEW_USER_TRIAL_DAYS = 7
+OWNER_CHATS_PAGE_SIZE = 6
+OWNER_CHAT_MESSAGES_PAGE_SIZE = 5
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +158,25 @@ class Settings:
     owner_id: int
     port: int
     db_path: str
+    turso_database_url: str = ""
+    turso_auth_token: str = ""
+
+
+def normalize_turso_url(url: str) -> str:
+    """Turn ``libsql://`` / ``turso://`` URLs into their HTTPS HTTP-API form."""
+    raw = (url or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    lower = raw.lower()
+    for prefix in ("libsql://", "turso://"):
+        if lower.startswith(prefix):
+            raw = "https://" + raw[len(prefix):]
+            break
+    if not raw.lower().startswith(("https://", "http://")):
+        raise ValueError(
+            "TURSO_DATABASE_URL должен начинаться с libsql://, turso:// или https://."
+        )
+    return raw
 
 
 def load_settings() -> Settings:
@@ -182,8 +206,31 @@ def load_settings() -> Settings:
         raise ValueError("PORT должен быть в диапазоне 1..65535.")
 
     db_path = (os.getenv("DB_PATH") or "messages.db").strip() or "messages.db"
+    turso_url_raw = (os.getenv("TURSO_DATABASE_URL") or "").strip()
+    turso_token = (os.getenv("TURSO_AUTH_TOKEN") or "").strip()
+    if turso_url_raw and not turso_token:
+        raise ValueError(
+            "Задан TURSO_DATABASE_URL, но не задан TURSO_AUTH_TOKEN. "
+            "Добавьте токен базы Turso в переменные окружения."
+        )
+    if turso_token and not turso_url_raw:
+        raise ValueError(
+            "Задан TURSO_AUTH_TOKEN, но не задан TURSO_DATABASE_URL. "
+            "Добавьте URL базы Turso (libsql://... или https://...)."
+        )
+    try:
+        turso_url = normalize_turso_url(turso_url_raw)
+    except ValueError as exc:
+        raise ValueError(str(exc)) from exc
 
-    return Settings(bot_token=bot_token, owner_id=owner_id, port=port, db_path=db_path)
+    return Settings(
+        bot_token=bot_token,
+        owner_id=owner_id,
+        port=port,
+        db_path=db_path,
+        turso_database_url=turso_url,
+        turso_auth_token=turso_token,
+    )
 
 
 def configure_logging() -> None:
@@ -536,18 +583,24 @@ def format_welcome(subscription_line: str | None = None) -> str:
         "Теперь я сам пришлю сюда:\n"
         "🗑️ удалённые сообщения собеседника\n"
         "✏️ изменённые сообщения (что было и что стало)\n"
-        "⏳ исчезающие фото и видео, если ответить на них\n\n"
-        "🔍 Проверьте: попросите друга написать вам и удалить сообщение."
+        "⏳ исчезающие фото, видео и голосовые, если ответить на них\n\n"
+        "🔍 Проверьте: попросите друга написать вам и удалить сообщение.\n"
+        "📂 Смотреть сохранённые переписки: «👤 Мой профиль» → «💬 Мои переписки»."
     )
     if subscription_line:
         text += "\n\n" + subscription_line
     return text
 
 
-def format_main_menu(status_line: str) -> str:
+def format_main_menu(status_line: str, *, trial_days: int = 0) -> str:
+    gift_line = ""
+    if trial_days > 0:
+        gift_line = (
+            f"🎁 Вам активирован бесплатный доступ на <b>{trial_days} дней</b>!\n"
+        )
     return (
         f"💎 <b>{BRAND_NAME}</b> — бот для защиты ваших чатов.\n\n"
-        f"{status_line}\n\n"
+        f"{gift_line}{status_line}\n\n"
         "Главное меню:"
     )
 
@@ -583,9 +636,9 @@ def format_free_days(referral_link: str | None = None) -> str:
 def format_media_info() -> str:
     return (
         "♾ <b>Исчезающие медиа</b>\n\n"
-        "Чтобы сохранить исчезающее фото или видео — ответьте на него любым "
+        "Чтобы сохранить исчезающее фото, видео или голосовое — ответьте на него любым "
         "сообщением, бот пришлёт файл в личные сообщения.\n\n"
-        "⚠️ <b>Отвечайте до того, как откроете фото или видео.</b> "
+        "⚠️ <b>Отвечайте до того, как откроете фото, видео или голосовое.</b> "
         "После просмотра оно исчезает, и бот уже не сможет прислать вам его."
     )
 
@@ -649,18 +702,21 @@ def format_profile_wipe_done(count: int) -> str:
     return f"✅ <b>Переписки удалены</b>\n\nУдалено сообщений: {count}."
 
 
-def build_main_keyboard() -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="💎 Продлить подписку", callback_data="sub:menu")],
-            [InlineKeyboardButton(text="🔥 Бесплатные дни", callback_data="free:menu")],
-            [
-                InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile:menu"),
-                InlineKeyboardButton(text="🆘 Поддержка", callback_data="support:menu"),
-            ],
-            [InlineKeyboardButton(text="♾ Исчезающие медиа", callback_data="media:info")],
-        ]
-    )
+def build_main_keyboard(*, is_admin: bool = False) -> InlineKeyboardMarkup:
+    rows = [
+        [InlineKeyboardButton(text="💎 Продлить подписку", callback_data="sub:menu")],
+        [InlineKeyboardButton(text="🔥 Бесплатные дни", callback_data="free:menu")],
+        [
+            InlineKeyboardButton(text="👤 Мой профиль", callback_data="profile:menu"),
+            InlineKeyboardButton(text="🆘 Поддержка", callback_data="support:menu"),
+        ],
+        [InlineKeyboardButton(text="♾ Исчезающие медиа", callback_data="media:info")],
+    ]
+    if is_admin:
+        rows.append(
+            [InlineKeyboardButton(text="🛠 Админ-панель", callback_data="adm:menu")]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def build_payment_method_keyboard() -> InlineKeyboardMarkup:
@@ -691,6 +747,7 @@ def build_profile_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="📨 Использовать промокод", callback_data="profile:promo")],
+            [InlineKeyboardButton(text="💬 Мои переписки", callback_data="profile:chats")],
             [InlineKeyboardButton(text="🗑 Удалить переписки", callback_data="profile:wipe")],
             [InlineKeyboardButton(text="↩ Назад", callback_data="menu:main")],
         ]
@@ -803,6 +860,354 @@ def parse_admin_grant_payload(payload: str | None) -> tuple[int, AdminGrantPlan]
     return user_id, plan
 
 
+ADMIN_DELETE_MODE_TITLES = {
+    "reset": "сброс профиля (рефералы, подписка, платежи, промокоды)",
+    "messages": "удаление переписок",
+    "all": "полное удаление по ID",
+}
+
+
+def format_admin_panel() -> str:
+    return (
+        "🛠 <b>Админ-панель</b>\n\n"
+        "Выберите действие:\n"
+        "• 🎁 <b>Выдать подписку</b> — по Telegram ID\n"
+        "• 🗑 <b>Удалить из БД по ID</b> — сбросить профиль/рефералы, "
+        "удалить переписки или все данные"
+    )
+
+
+def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🎁 Выдать подписку", callback_data="adm:grant")],
+            [InlineKeyboardButton(text="🗑 Удалить из БД по ID", callback_data="adm:delete")],
+            [InlineKeyboardButton(text="↩ Назад", callback_data="menu:main")],
+        ]
+    )
+
+
+def format_admin_delete_prompt() -> str:
+    return (
+        "🗑 <b>Удаление из БД по ID</b>\n\n"
+        "Отправьте Telegram ID пользователя (только цифры).\n"
+        "Например: <code>123456789</code>\n\n"
+        "Для отмены: /cancel"
+    )
+
+
+def format_admin_user_info(
+    user_id: int,
+    info: dict[str, Any],
+    *,
+    owner_id: int | None = None,
+) -> str:
+    user = info.get("user")
+    subscription = info.get("subscription")
+    lines = [
+        "🗑 <b>Удаление из БД по ID</b>",
+        "",
+        f"👤 ID: <code>{user_id}</code>",
+    ]
+    if user is not None:
+        lines.append("📝 Запись в users: <b>есть</b>")
+        first_seen = int(user.get("first_seen_at") or 0)
+        if first_seen:
+            lines.append(f"🕒 Первый запуск: {format_msk(first_seen)}")
+        referrer_id = user.get("referrer_id")
+        if referrer_id:
+            lines.append(f"🔗 Пришёл по ссылке: <code>{int(referrer_id)}</code>")
+        else:
+            lines.append("🔗 Пришёл по ссылке: —")
+    else:
+        lines.append("📝 Запись в users: <b>нет</b>")
+    lines.append(f"👥 Пригласил пользователей: {int(info.get('referrals_count') or 0)}")
+
+    if subscription is not None:
+        sub_line = format_subscription_line(
+            user_id,
+            int(subscription.get("paid_until") or 0),
+            owner_id=owner_id,
+            lifetime=bool(subscription.get("lifetime")),
+        )
+    else:
+        sub_line = format_subscription_line(user_id, 0, owner_id=owner_id)
+    lines.append(sub_line)
+    lines.append(
+        f"💳 Платежей: {int(info.get('payments_count') or 0)} "
+        f"({int(info.get('payments_stars') or 0)} ⭐)"
+    )
+    lines.append(f"🎟 Промокодов использовано: {int(info.get('promo_redemptions') or 0)}")
+    lines.append(
+        f"🔌 Подключений: {int(info.get('connections_count') or 0)} · "
+        f"💬 Сообщений: {int(info.get('messages_count') or 0)}"
+    )
+    lines.extend(
+        [
+            "",
+            "<b>Что удалить:</b>",
+            "🧹 <b>Сбросить профиль</b> — users, подписка, платежи и промокоды. "
+            "Переписки и подключения останутся.",
+            "🗑 <b>Удалить переписки</b> — только сохранённые сообщения этого ID.",
+            "💥 <b>Удалить всё</b> — профиль, подписка, платежи, промокоды, "
+            "подключения и переписки.",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def build_admin_user_keyboard(user_id: int, info: dict[str, Any]) -> InlineKeyboardMarkup:
+    messages_count = int(info.get("messages_count") or 0)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(
+                text="🧹 Сбросить профиль",
+                callback_data=f"adm:del_exe:reset:{user_id}",
+            )],
+            [InlineKeyboardButton(
+                text=f"🗑 Удалить переписки ({messages_count})",
+                callback_data=f"adm:del_exe:messages:{user_id}",
+            )],
+            [InlineKeyboardButton(
+                text="💥 Удалить всё по ID",
+                callback_data=f"adm:del_exe:all:{user_id}",
+            )],
+            [InlineKeyboardButton(text="↩ Назад", callback_data="adm:menu")],
+        ]
+    )
+
+
+def parse_admin_delete_payload(payload: str | None) -> tuple[str, int] | None:
+    """Parse ``adm:del_exe:<mode>:<user_id>`` into a mode and target user."""
+    parts = (payload or "").split(":")
+    if len(parts) != 4 or parts[0] != "adm" or parts[1] != "del_exe":
+        return None
+    mode = parts[2]
+    if mode not in ADMIN_DELETE_MODE_TITLES:
+        return None
+    user_id = parse_telegram_user_id(parts[3])
+    if user_id is None:
+        return None
+    return mode, user_id
+
+
+def format_admin_delete_result(user_id: int, mode: str, counts: dict[str, int]) -> str:
+    title = ADMIN_DELETE_MODE_TITLES.get(mode, mode)
+    lines = [
+        "✅ <b>Удаление выполнено</b>",
+        "",
+        f"👤 ID: <code>{user_id}</code>",
+        f"Режим: <b>{html.escape(title)}</b>",
+        "",
+    ]
+    if mode in {"reset", "all"}:
+        lines.append(
+            "🧹 Запись users: "
+            + ("удалена" if counts.get("users") else "не найдена")
+        )
+        lines.append(f"💎 Подписка: удалено записей {counts.get('subscriptions', 0)}")
+        lines.append(f"💳 Платежи: удалено записей {counts.get('payments', 0)}")
+        lines.append(
+            f"🎟 Промокоды: удалено активаций {counts.get('promo_redemptions', 0)}"
+        )
+    if mode in {"messages", "all"}:
+        lines.append(f"💬 Переписки: удалено сообщений {counts.get('messages', 0)}")
+    if mode == "all":
+        lines.append(
+            f"🔌 Подключения: удалено записей {counts.get('connections', 0)}"
+        )
+    return "\n".join(lines)
+
+
+def build_admin_delete_result_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🗑 Удалить ещё по ID", callback_data="adm:delete")],
+            [
+                InlineKeyboardButton(text="🛠 В админ-панель", callback_data="adm:menu"),
+                InlineKeyboardButton(text="↩ В меню", callback_data="menu:main"),
+            ],
+        ]
+    )
+
+
+def parse_owner_chats_page(payload: str | None) -> int | None:
+    """Parse ``profile:chats`` or ``profile:chats:<page>`` into a page number."""
+    parts = (payload or "").split(":")
+    if len(parts) == 2 and parts[0] == "profile" and parts[1] == "chats":
+        return 0
+    if len(parts) == 3 and parts[0] == "profile" and parts[1] == "chats":
+        if parts[2].isascii() and parts[2].isdigit():
+            return int(parts[2])
+    return None
+
+
+def parse_owner_chat_payload(payload: str | None) -> tuple[int, int] | None:
+    """Parse ``profile:chat:<chat_id>:<page>`` into a chat ID and page."""
+    parts = (payload or "").split(":")
+    if len(parts) != 4 or parts[0] != "profile" or parts[1] != "chat":
+        return None
+    try:
+        chat_id = int(parts[2])
+    except ValueError:
+        return None
+    if not (parts[3].isascii() and parts[3].isdigit()):
+        return None
+    return chat_id, int(parts[3])
+
+
+def format_msk_short(timestamp: int) -> str:
+    return datetime.fromtimestamp(timestamp, MSK).strftime("%d.%m.%y %H:%M")
+
+
+def format_owner_chats_list(
+    chats: Sequence[dict[str, Any]],
+    *,
+    total_chats: int,
+    page: int,
+    total_pages: int,
+) -> str:
+    if not chats:
+        return (
+            "💬 <b>Сохранённые переписки</b>\n\n"
+            "У вас пока нет сохранённых переписок.\n"
+            "Они появятся здесь, как только бот получит сообщения из подключённого Telegram Business."
+        )
+    lines = [
+        "💬 <b>Сохранённые переписки</b>",
+        "",
+        f"Всего чатов: <b>{total_chats}</b> · страница {page + 1}/{total_pages}",
+        "Выберите чат, чтобы посмотреть сообщения:",
+        "",
+    ]
+    start = page * OWNER_CHATS_PAGE_SIZE
+    for index, chat in enumerate(chats, start=start + 1):
+        chat_id = int(chat["chat_id"])
+        peer_name = str(chat.get("peer_name") or "").strip()
+        title = escape_clip(peer_name, 80) if peer_name else "Чат"
+        lines.append(
+            f"{index}. <b>{title}</b> · <code>{chat_id}</code>\n"
+            f"   💬 {int(chat.get('message_count') or 0)} сообщ. · "
+            f"{format_msk_short(int(chat.get('last_at') or 0))}"
+        )
+    return "\n".join(lines)
+
+
+def build_owner_chats_keyboard(
+    chats: Sequence[dict[str, Any]],
+    *,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    for chat in chats:
+        chat_id = int(chat["chat_id"])
+        peer_name = str(chat.get("peer_name") or "").strip() or f"Чат {chat_id}"
+        label = escape_clip(peer_name, 24)
+        count = int(chat.get("message_count") or 0)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"💬 {label} · {count}",
+                    callback_data=f"profile:chat:{chat_id}:0",
+                )
+            ]
+        )
+    if total_pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton(
+                    text="⬅ Назад",
+                    callback_data=f"profile:chats:{page - 1}",
+                )
+            )
+        if page + 1 < total_pages:
+            nav.append(
+                InlineKeyboardButton(
+                    text="Вперёд ➡",
+                    callback_data=f"profile:chats:{page + 1}",
+                )
+            )
+        if nav:
+            rows.append(nav)
+    rows.append([InlineKeyboardButton(text="↩ Назад", callback_data="profile:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_owner_chat_messages(
+    chat_id: int,
+    *,
+    peer_name: str | None,
+    rows: Sequence[dict[str, Any]],
+    total: int,
+    page: int,
+    total_pages: int,
+    owner_id: int,
+) -> str:
+    title = (
+        f"<b>{escape_clip(peer_name, 80)}</b>"
+        if peer_name and peer_name.strip()
+        else f"<b>Чат <code>{chat_id}</code></b>"
+    )
+    lines = [
+        f"💬 {title}",
+        f"<code>{chat_id}</code> · всего сообщений: <b>{total}</b> · "
+        f"страница {page + 1}/{total_pages}",
+        "",
+    ]
+    if not rows:
+        lines.append("В этом чате пока нет сохранённых сообщений.")
+        return "\n".join(lines)
+    start = page * OWNER_CHAT_MESSAGES_PAGE_SIZE
+    for index, row in enumerate(rows, start=start + 1):
+        sender_id = int(row.get("sender_id") or 0)
+        is_owner = bool(row.get("is_owner")) or sender_id == owner_id
+        if is_owner:
+            who = "Вы"
+        else:
+            who = escape_clip(str(row.get("sender_name") or "Собеседник"), 60)
+        when = format_msk_short(int(row.get("created_at") or 0))
+        deleted_mark = " · 🗑 удалено" if row.get("is_deleted") else ""
+        content = display_content(
+            str(row.get("msg_type") or OTHER_TYPE),
+            row.get("text") if isinstance(row.get("text"), str) else None,
+        )
+        lines.append(
+            f"{index}. <b>{who}</b> · {when}{deleted_mark}\n"
+            f"{escape_clip(content, 260)}"
+        )
+    return "\n".join(lines)
+
+
+def build_owner_chat_keyboard(
+    chat_id: int,
+    *,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    rows: list[list[InlineKeyboardButton]] = []
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton(
+                text="⬅ Новее",
+                callback_data=f"profile:chat:{chat_id}:{page - 1}",
+            )
+        )
+    if page + 1 < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="Старее ➡",
+                callback_data=f"profile:chat:{chat_id}:{page + 1}",
+            )
+        )
+    if nav:
+        rows.append(nav)
+    rows.append([InlineKeyboardButton(text="↩ К списку чатов", callback_data="profile:chats:0")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 # ---------------------------------------------------------------------------
 # SQLite storage
 # ---------------------------------------------------------------------------
@@ -880,23 +1285,298 @@ CREATE TABLE IF NOT EXISTS promo_redemptions (
 """
 
 
-class Database:
-    """Small aiosqlite wrapper. All writes are committed immediately."""
+def _encode_turso_arg(value: Any) -> dict[str, Any]:
+    """Encode a Python value for Turso's Hrana-over-HTTP JSON protocol."""
+    if value is None:
+        return {"type": "null"}
+    if isinstance(value, bool):
+        value = int(value)
+    if isinstance(value, int):
+        return {"type": "integer", "value": str(value)}
+    if isinstance(value, float):
+        return {"type": "float", "value": value}
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return {
+            "type": "blob",
+            "base64": base64.b64encode(bytes(value)).decode("ascii"),
+        }
+    return {"type": "text", "value": str(value)}
 
-    def __init__(self, path: str) -> None:
+
+def _decode_turso_value(value: Any) -> Any:
+    """Decode one typed Hrana value from a Turso response."""
+    if not isinstance(value, dict):
+        return value
+    value_type = value.get("type")
+    if value_type == "null":
+        return None
+    if value_type == "integer":
+        return int(value.get("value") or 0)
+    if value_type == "float":
+        raw = value.get("value")
+        return float(raw) if raw is not None else None
+    if value_type == "blob":
+        return base64.b64decode(value.get("base64") or "")
+    if value_type == "text":
+        raw = value.get("value")
+        return "" if raw is None else str(raw)
+    return value.get("value")
+
+
+def split_sql_statements(script: str) -> list[str]:
+    """Split an SQL script into statements, respecting quoted literals."""
+    statements: list[str] = []
+    buf: list[str] = []
+    quote_char: str | None = None
+    index = 0
+    length = len(script)
+    while index < length:
+        char = script[index]
+        if quote_char is not None:
+            buf.append(char)
+            if char == quote_char:
+                if index + 1 < length and script[index + 1] == quote_char:
+                    buf.append(script[index + 1])
+                    index += 2
+                    continue
+                quote_char = None
+            index += 1
+            continue
+        if char in ("'", '"', "`"):
+            quote_char = char
+            buf.append(char)
+        elif char == ";":
+            statement = "".join(buf).strip()
+            if statement:
+                statements.append(statement)
+            buf = []
+        else:
+            buf.append(char)
+        index += 1
+    statement = "".join(buf).strip()
+    if statement:
+        statements.append(statement)
+    return statements
+
+
+class TursoRow(dict):
+    """Row that supports both ``row["column"]`` and ``row[0]`` access."""
+
+    __slots__ = ("_values",)
+
+    def __init__(self, columns: Sequence[str], values: Sequence[Any]) -> None:
+        super().__init__(zip(columns, values))
+        self._values = tuple(values)
+
+    def __getitem__(self, key: Any) -> Any:
+        if isinstance(key, int):
+            return self._values[key]
+        return super().__getitem__(key)
+
+
+class TursoCursor:
+    def __init__(self, rows: list[TursoRow], rowcount: int = 0) -> None:
+        self._rows = rows
+        self._index = 0
+        self.rowcount = rowcount
+        self.lastrowid = None
+
+    async def fetchone(self) -> TursoRow | None:
+        if self._index >= len(self._rows):
+            return None
+        row = self._rows[self._index]
+        self._index += 1
+        return row
+
+    async def fetchall(self) -> list[TursoRow]:
+        rows = self._rows[self._index :]
+        self._index = len(self._rows)
+        return rows
+
+    async def close(self) -> None:
+        return None
+
+
+class TursoConnection:
+    """Minimal aiosqlite-like connection over Turso SQL over HTTP (/v2/pipeline).
+
+    Uses the existing aiohttp dependency, so there are no native wheels to
+    build. Every statement is sent as a short-lived stream with ``close``.
+    """
+
+    RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+    def __init__(self, url: str, token: str, timeout: float = 30.0) -> None:
+        self.url = normalize_turso_url(url)
+        self.endpoint = f"{self.url}/v2/pipeline"
+        self.token = token
+        self._timeout = aiohttp.ClientTimeout(total=timeout)
+        self._session: aiohttp.ClientSession | None = None
+        self._session_lock = asyncio.Lock()
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            async with self._session_lock:
+                if self._session is None or self._session.closed:
+                    self._session = aiohttp.ClientSession(
+                        timeout=self._timeout,
+                        headers={
+                            "Authorization": f"Bearer {self.token}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+        return self._session
+
+    @staticmethod
+    def _check_results(results: list[Any]) -> None:
+        for result in results:
+            if not isinstance(result, dict):
+                raise RuntimeError("Turso вернул некорректный результат запроса")
+            if result.get("type") == "error":
+                error = result.get("error") or {}
+                message = (
+                    error.get("message") if isinstance(error, dict) else str(error)
+                )
+                raise RuntimeError(f"Ошибка Turso: {message or 'неизвестная ошибка'}")
+
+    async def _pipeline(self, requests: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        session = await self._get_session()
+        payload = {"requests": requests}
+        last_error: Exception | None = None
+        for attempt in range(3):
+            try:
+                async with session.post(self.endpoint, json=payload) as response:
+                    text = await response.text()
+                    if response.status in self.RETRY_STATUSES and attempt < 2:
+                        last_error = RuntimeError(
+                            f"Turso HTTP {response.status}: {text[:300]}"
+                        )
+                        await asyncio.sleep(0.5 * (attempt + 1))
+                        continue
+                    if response.status >= 400:
+                        raise RuntimeError(
+                            f"Turso HTTP {response.status}: {text[:500]}"
+                        )
+                    try:
+                        data = json.loads(text)
+                    except ValueError as exc:
+                        raise RuntimeError(
+                            f"Turso вернул некорректный JSON: {text[:200]}"
+                        ) from exc
+                    results = data.get("results")
+                    if not isinstance(results, list):
+                        raise RuntimeError("Turso вернул ответ без поля results")
+                    return results
+            except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+                last_error = exc
+                if attempt < 2:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+                    continue
+                raise RuntimeError(f"Нет связи с Turso: {exc}") from exc
+        raise last_error or RuntimeError("Не удалось выполнить запрос к Turso")
+
+    async def execute(
+        self, sql: str, params: Sequence[Any] = ()
+    ) -> TursoCursor:
+        statement: dict[str, Any] = {"sql": sql}
+        args = [_encode_turso_arg(value) for value in (params or ())]
+        if args:
+            statement["args"] = args
+        results = await self._pipeline(
+            [{"type": "execute", "stmt": statement}, {"type": "close"}]
+        )
+        self._check_results(results)
+        first = results[0].get("response") or {}
+        result = first.get("result") or {}
+        columns = [
+            str(column.get("name") or "")
+            for column in (result.get("cols") or [])
+            if isinstance(column, dict)
+        ]
+        rows = [
+            TursoRow(
+                columns,
+                [_decode_turso_value(value) for value in (raw_row or [])],
+            )
+            for raw_row in (result.get("rows") or [])
+        ]
+        rowcount = int(result.get("affected_row_count") or 0)
+        return TursoCursor(rows, rowcount=rowcount)
+
+    async def executescript(self, script: str) -> None:
+        statements = split_sql_statements(script)
+        if not statements:
+            return
+        requests: list[dict[str, Any]] = [
+            {"type": "execute", "stmt": {"sql": statement}}
+            for statement in statements
+        ]
+        requests.append({"type": "close"})
+        results = await self._pipeline(requests)
+        self._check_results(results)
+
+    async def commit(self) -> None:
+        # Each Turso pipeline statement is committed automatically.
+        return None
+
+    async def close(self) -> None:
+        if self._session is not None:
+            await self._session.close()
+            self._session = None
+
+
+class Database:
+    """SQLite-compatible storage: local aiosqlite or persistent Turso."""
+
+    def __init__(
+        self,
+        path: str,
+        *,
+        turso_url: str | None = None,
+        turso_token: str | None = None,
+    ) -> None:
         self.path = path
-        self._conn: aiosqlite.Connection | None = None
+        self.turso_url = normalize_turso_url(turso_url or "")
+        self.turso_token = (turso_token or "").strip()
+        if self.turso_url and not self.turso_token:
+            raise ValueError("Для Turso не задан TURSO_AUTH_TOKEN")
+        self._conn: Any = None
         self._delete_lock = asyncio.Lock()
         self._subscription_lock = asyncio.Lock()
 
     @property
-    def conn(self) -> aiosqlite.Connection:
+    def is_remote(self) -> bool:
+        return bool(self.turso_url)
+
+    @property
+    def label(self) -> str:
+        if self.is_remote:
+            return f"Turso ({self.turso_url})"
+        return f"SQLite ({self.path})"
+
+    @property
+    def conn(self) -> Any:
         if self._conn is None:
             raise RuntimeError("База данных не подключена")
         return self._conn
 
     async def connect(self) -> None:
         if self._conn is not None:
+            return
+
+        if self.is_remote:
+            connection = TursoConnection(self.turso_url, self.turso_token)
+            try:
+                cursor = await connection.execute("SELECT 1")
+                await cursor.close()
+                await connection.executescript(SCHEMA)
+                self._conn = connection
+                await self._migrate()
+            except Exception:
+                await connection.close()
+                if self._conn is connection:
+                    self._conn = None
+                raise
             return
 
         if self.path != ":memory:":
@@ -1070,6 +1750,207 @@ class Database:
             await cursor.close()
             await self.conn.commit()
         return deleted
+
+    async def get_owner_chats(self, user_id: int) -> list[dict[str, Any]]:
+        """List chats saved for all business connections of an owner."""
+        connection_ids = await self.get_owner_connection_ids(user_id)
+        if not connection_ids:
+            return []
+        placeholders = ",".join("?" for _ in connection_ids)
+        cursor = await self.conn.execute(
+            f"""
+            SELECT
+                chat_id,
+                COUNT(*) AS message_count,
+                MAX(updated_at) AS last_at
+            FROM messages
+            WHERE business_connection_id IN ({placeholders})
+            GROUP BY chat_id
+            ORDER BY last_at DESC, chat_id ASC
+            """,
+            tuple(connection_ids),
+        )
+        chats = [dict(row) for row in await cursor.fetchall()]
+        await cursor.close()
+        for chat in chats:
+            cursor = await self.conn.execute(
+                f"""
+                SELECT sender_name FROM messages
+                WHERE chat_id = ?
+                  AND business_connection_id IN ({placeholders})
+                  AND is_owner = 0
+                  AND sender_name != ''
+                ORDER BY updated_at DESC, message_id DESC
+                LIMIT 1
+                """,
+                (int(chat["chat_id"]), *connection_ids),
+            )
+            peer = await cursor.fetchone()
+            await cursor.close()
+            chat["peer_name"] = str(peer["sender_name"]) if peer is not None else ""
+        return chats
+
+    async def get_owner_chat_messages_page(
+        self,
+        user_id: int,
+        chat_id: int,
+        *,
+        limit: int,
+        offset: int,
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Return one newest-first page of saved messages for an owner's chat."""
+        connection_ids = await self.get_owner_connection_ids(user_id)
+        if not connection_ids:
+            return [], 0
+        placeholders = ",".join("?" for _ in connection_ids)
+        cursor = await self.conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt FROM messages
+            WHERE chat_id = ? AND business_connection_id IN ({placeholders})
+            """,
+            (chat_id, *connection_ids),
+        )
+        count_row = await cursor.fetchone()
+        await cursor.close()
+        total = int(count_row["cnt"]) if count_row is not None else 0
+        if total == 0:
+            return [], 0
+        cursor = await self.conn.execute(
+            f"""
+            SELECT * FROM messages
+            WHERE chat_id = ? AND business_connection_id IN ({placeholders})
+            ORDER BY updated_at DESC, message_id DESC
+            LIMIT ? OFFSET ?
+            """,
+            (chat_id, *connection_ids, int(limit), int(offset)),
+        )
+        rows = [dict(row) for row in await cursor.fetchall()]
+        await cursor.close()
+        return rows, total
+
+    async def get_user_admin_info(self, user_id: int) -> dict[str, Any]:
+        """Collect everything the admin card shows before deleting a user."""
+        cursor = await self.conn.execute(
+            "SELECT * FROM users WHERE user_id = ?", (user_id,)
+        )
+        user_row = await cursor.fetchone()
+        await cursor.close()
+
+        cursor = await self.conn.execute(
+            "SELECT * FROM subscriptions WHERE user_id = ?", (user_id,)
+        )
+        sub_row = await cursor.fetchone()
+        await cursor.close()
+
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt, COALESCE(SUM(stars), 0) AS stars "
+            "FROM payments WHERE user_id = ?",
+            (user_id,),
+        )
+        payment_row = await cursor.fetchone()
+        await cursor.close()
+
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM promo_redemptions WHERE user_id = ?",
+            (user_id,),
+        )
+        promo_row = await cursor.fetchone()
+        await cursor.close()
+
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) AS cnt FROM users WHERE referrer_id = ?",
+            (user_id,),
+        )
+        referral_row = await cursor.fetchone()
+        await cursor.close()
+
+        connection_ids = await self.get_owner_connection_ids(user_id)
+        messages_count = 0
+        if connection_ids:
+            placeholders = ",".join("?" for _ in connection_ids)
+            cursor = await self.conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM messages "
+                f"WHERE business_connection_id IN ({placeholders})",
+                tuple(connection_ids),
+            )
+            msg_row = await cursor.fetchone()
+            await cursor.close()
+            messages_count = int(msg_row["cnt"]) if msg_row is not None else 0
+
+        return {
+            "user": dict(user_row) if user_row is not None else None,
+            "subscription": dict(sub_row) if sub_row is not None else None,
+            "payments_count": int(payment_row["cnt"]) if payment_row is not None else 0,
+            "payments_stars": int(payment_row["stars"]) if payment_row is not None else 0,
+            "promo_redemptions": int(promo_row["cnt"]) if promo_row is not None else 0,
+            "referrals_count": int(referral_row["cnt"]) if referral_row is not None else 0,
+            "connection_ids": connection_ids,
+            "connections_count": len(connection_ids),
+            "messages_count": messages_count,
+        }
+
+    async def admin_delete_user(self, user_id: int, mode: str) -> dict[str, int]:
+        """Delete a user's data by ID for tests/anti-cheat.
+
+        Modes:
+        - ``reset``: users, subscriptions, payments and promo redemptions;
+        - ``messages``: saved messages of the user's business connections;
+        - ``all``: both of the above plus the business connections themselves.
+        """
+        if mode not in ADMIN_DELETE_MODE_TITLES:
+            raise ValueError(f"Неизвестный режим удаления: {mode}")
+        counts = {
+            "users": 0,
+            "subscriptions": 0,
+            "payments": 0,
+            "promo_redemptions": 0,
+            "messages": 0,
+            "connections": 0,
+        }
+        connection_ids = await self.get_owner_connection_ids(user_id)
+        async with self._delete_lock:
+            if mode in {"messages", "all"} and connection_ids:
+                placeholders = ",".join("?" for _ in connection_ids)
+                cursor = await self.conn.execute(
+                    f"DELETE FROM messages WHERE business_connection_id IN ({placeholders})",
+                    tuple(connection_ids),
+                )
+                counts["messages"] = int(cursor.rowcount or 0)
+                await cursor.close()
+            if mode == "all":
+                cursor = await self.conn.execute(
+                    "DELETE FROM business_connections WHERE user_id = ?",
+                    (user_id,),
+                )
+                counts["connections"] = int(cursor.rowcount or 0)
+                await cursor.close()
+            if mode in {"reset", "all"}:
+                cursor = await self.conn.execute(
+                    "SELECT code, COUNT(*) AS cnt FROM promo_redemptions "
+                    "WHERE user_id = ? GROUP BY code",
+                    (user_id,),
+                )
+                promo_rows = await cursor.fetchall()
+                await cursor.close()
+                for promo_row in promo_rows:
+                    await self.conn.execute(
+                        "UPDATE promo_codes SET uses = MAX(uses - ?, 0) WHERE code = ?",
+                        (int(promo_row["cnt"]), str(promo_row["code"])),
+                    )
+                for table, key in (
+                    ("promo_redemptions", "promo_redemptions"),
+                    ("payments", "payments"),
+                    ("subscriptions", "subscriptions"),
+                    ("users", "users"),
+                ):
+                    cursor = await self.conn.execute(
+                        f"DELETE FROM {table} WHERE user_id = ?",
+                        (user_id,),
+                    )
+                    counts[key] = int(cursor.rowcount or 0)
+                    await cursor.close()
+            await self.conn.commit()
+        return counts
 
     async def claim_deleted(
         self,
@@ -1431,12 +2312,15 @@ class BusinessLogger:
         self._expired_notified_at: dict[int, int] = {}
         # Admin ID waiting for a user ID after /grant without arguments.
         self._awaiting_grant_for: int | None = None
+        # Admin ID waiting for a user ID to delete from the DB via the admin panel.
+        self._awaiting_delete_for: int | None = None
         # Users who pressed "Использовать промокод" and should send the code next.
         self._awaiting_promo_for: set[int] = set()
         self.router = Router(name="business_logger")
         self.router.message.register(self.handle_successful_payment, F.successful_payment)
         self.router.message.register(self.handle_start, CommandStart())
         self.router.message.register(self.handle_grant_command, Command("grant", "admin"))
+        self.router.message.register(self.handle_stars_command, Command("stars", "balance"))
         self.router.message.register(
             self.handle_paysupport_command, Command("paysupport", "support")
         )
@@ -1510,6 +2394,10 @@ class BusinessLogger:
         )
         return owner_user, owner_chat
 
+    def _main_keyboard(self, user_id: int) -> InlineKeyboardMarkup:
+        """Main menu with the admin button shown only to OWNER_ID."""
+        return build_main_keyboard(is_admin=(user_id == self.owner_id))
+
     async def _subscription_line(self, user_id: int) -> str:
         row = await self.db.get_subscription(user_id)
         paid_until = int(row["paid_until"]) if row is not None else 0
@@ -1567,7 +2455,7 @@ class BusinessLogger:
         await self._send_text(
             format_subscription_required(),
             chat_id=chat_id,
-            reply_markup=build_main_keyboard(),
+            reply_markup=self._main_keyboard(user_id),
         )
 
     # ----- sending helpers -------------------------------------------------
@@ -1779,6 +2667,16 @@ class BusinessLogger:
             )
             return False
 
+    async def _star_balance_line(self) -> str:
+        """Human-readable current Stars balance of the bot owner."""
+        try:
+            balance = await self.bot.get_my_star_balance()
+        except Exception as exc:
+            logger.warning("Не удалось получить баланс Stars бота: %s", exc)
+            return ""
+        amount = int(getattr(balance, "amount", 0) or 0)
+        return f"⭐ Баланс бота: <b>{amount}</b> Stars"
+
     # ----- handlers --------------------------------------------------------
 
     async def handle_start(self, message: Message) -> None:
@@ -1795,12 +2693,34 @@ class BusinessLogger:
             if referrer_id == user_id:
                 referrer_id = None
         is_new = await self.db.register_user(user_id, referrer_id=referrer_id)
-        if is_new and referrer_id is not None:
-            await self._apply_referral_bonus(referrer_id, message.from_user)
+        trial_days = 0
+        if is_new:
+            # One-time 7-day trial for each new user. The users table row makes
+            # this truly one-time: repeated /start calls are not new anymore.
+            # The admin always has access, so no trial row is needed for them.
+            if user_id != self.owner_id:
+                _, lifetime = await self.db.grant_subscription(
+                    user_id=user_id,
+                    plan_id="trial",
+                    days=NEW_USER_TRIAL_DAYS,
+                )
+                if not lifetime:
+                    trial_days = NEW_USER_TRIAL_DAYS
+                logger.info(
+                    "Новому пользователю %s выдан пробный период %s дн. (lifetime=%s)",
+                    user_id,
+                    NEW_USER_TRIAL_DAYS,
+                    lifetime,
+                )
+            if referrer_id is not None:
+                await self._apply_referral_bonus(referrer_id, message.from_user)
         await self._send_text(
-            format_main_menu(await self._main_menu_status(user_id)),
+            format_main_menu(
+                await self._main_menu_status(user_id),
+                trial_days=trial_days,
+            ),
             chat_id=user_id,
-            reply_markup=build_main_keyboard(),
+            reply_markup=self._main_keyboard(user_id),
         )
 
     async def _apply_referral_bonus(self, referrer_id: int, invited_user: Any) -> None:
@@ -1837,7 +2757,7 @@ class BusinessLogger:
             f"👤 {name} запустил бота.\n"
             f"{bonus_line}\n{status_line}",
             chat_id=referrer_id,
-            reply_markup=build_main_keyboard(),
+            reply_markup=self._main_keyboard(referrer_id),
         )
 
     async def _send_admin_grant_menu(self, target_id: int, chat_id: int) -> None:
@@ -1852,7 +2772,7 @@ class BusinessLogger:
         """/grant [user_id] — let the admin grant a subscription by Telegram ID."""
         if message.from_user is None or message.from_user.id != self.owner_id:
             return
-        self._awaiting_promo_for.discard(self.owner_id)
+        self._reset_awaiting_state(self.owner_id)
         parts = (message.text or "").split(maxsplit=1)
         raw_id = parts[1].strip() if len(parts) > 1 else ""
         if not raw_id:
@@ -1877,11 +2797,74 @@ class BusinessLogger:
         self._awaiting_grant_for = None
         await self._send_admin_grant_menu(target_id, chat_id=self.owner_id)
 
+    async def handle_stars_command(self, message: Message) -> None:
+        """/stars — show the bot's Telegram Stars balance and recent transactions."""
+        if message.from_user is None or message.from_user.id != self.owner_id:
+            return
+        self._reset_awaiting_state(self.owner_id)
+        try:
+            balance = await self.bot.get_my_star_balance()
+            transactions = await self.bot.get_star_transactions(limit=10)
+        except Exception:
+            logger.exception("Не удалось получить Stars-баланс бота")
+            await self._send_text(
+                "❌ Не удалось получить баланс Stars. Попробуйте позже.",
+                chat_id=self.owner_id,
+            )
+            return
+
+        amount = int(getattr(balance, "amount", 0) or 0)
+        lines = [
+            "⭐ <b>Stars на балансе бота</b>",
+            "",
+            f"💰 Доступно: <b>{amount}</b> Stars",
+            "",
+        ]
+        txs = list(getattr(transactions, "transactions", []) or [])
+        if txs:
+            lines.append("🧾 <b>Последние операции</b>")
+            for tx in txs[:10]:
+                tx_amount = int(getattr(tx, "amount", 0) or 0)
+                sign = "+" if tx_amount > 0 else ""
+                tx_date = getattr(tx, "date", None)
+                date_text = (
+                    tx_date.strftime("%d.%m.%Y %H:%M")
+                    if hasattr(tx_date, "strftime")
+                    else ""
+                )
+                line = f"• {sign}{tx_amount} ⭐"
+                if date_text:
+                    line += f" — {date_text}"
+                lines.append(line)
+        else:
+            lines.append("Операций пока нет.")
+
+        lines.extend(
+            [
+                "",
+                "<i>Stars зачисляются Telegram на баланс владельца бота автоматически "
+                "после каждой оплаты подписки.</i>",
+            ]
+        )
+        await self._send_text("\n".join(lines), chat_id=self.owner_id)
+
     async def handle_admin_grant_user_id(self, message: Message) -> None:
         """Handle plain text input: admin's target ID or a promo code."""
         if message.from_user is None:
             return
         user_id = message.from_user.id
+        if user_id == self.owner_id and self._awaiting_delete_for == self.owner_id:
+            target_id = parse_telegram_user_id(message.text)
+            if target_id is None:
+                await self._send_text(
+                    "❌ Некорректный ID. Отправьте положительное число цифрами, "
+                    "например <code>123456789</code>.\n\nДля отмены: /cancel",
+                    chat_id=self.owner_id,
+                )
+                return
+            self._awaiting_delete_for = None
+            await self._send_admin_user_card(target_id, chat_id=self.owner_id)
+            return
         if user_id == self.owner_id and self._awaiting_grant_for == self.owner_id:
             target_id = parse_telegram_user_id(message.text)
             if target_id is None:
@@ -1896,6 +2879,14 @@ class BusinessLogger:
             return
         if user_id in self._awaiting_promo_for:
             await self._redeem_promo_code(user_id, message.text)
+
+    async def _send_admin_user_card(self, target_id: int, chat_id: int) -> None:
+        info = await self.db.get_user_admin_info(target_id)
+        await self._send_text(
+            format_admin_user_info(target_id, info, owner_id=self.owner_id),
+            chat_id=chat_id,
+            reply_markup=build_admin_user_keyboard(target_id, info),
+        )
 
     async def _redeem_promo_code(self, user_id: int, raw_code: str | None) -> None:
         self._awaiting_promo_for.discard(user_id)
@@ -1924,7 +2915,7 @@ class BusinessLogger:
                 f"Бонус: <b>{bonus}</b>\n"
                 f"{status_line}",
                 chat_id=user_id,
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(user_id),
             )
             return
         if status == "already":
@@ -1936,7 +2927,7 @@ class BusinessLogger:
         await self._send_text(
             text,
             chat_id=user_id,
-            reply_markup=build_main_keyboard(),
+            reply_markup=self._main_keyboard(user_id),
         )
 
     async def handle_cancel_command(self, message: Message) -> None:
@@ -1944,13 +2935,19 @@ class BusinessLogger:
             return
         user_id = message.from_user.id
         cancelled_grant = False
+        cancelled_delete = False
         if user_id == self.owner_id and self._awaiting_grant_for == self.owner_id:
             self._awaiting_grant_for = None
             cancelled_grant = True
+        if user_id == self.owner_id and self._awaiting_delete_for == self.owner_id:
+            self._awaiting_delete_for = None
+            cancelled_delete = True
         cancelled_promo = user_id in self._awaiting_promo_for
         self._awaiting_promo_for.discard(user_id)
         if cancelled_grant:
             await self._send_text("❌ Выдача подписки отменена.", chat_id=user_id)
+        elif cancelled_delete:
+            await self._send_text("❌ Удаление из БД отменено.", chat_id=user_id)
         elif cancelled_promo:
             await self._send_text("❌ Ввод промокода отменён.", chat_id=user_id)
 
@@ -1978,6 +2975,7 @@ class BusinessLogger:
         self._awaiting_promo_for.discard(user_id)
         if user_id == self.owner_id:
             self._awaiting_grant_for = None
+            self._awaiting_delete_for = None
 
     async def handle_refund_command(self, message: Message) -> None:
         """/refund <charge_id> — admin refunds a Stars payment via Telegram."""
@@ -2150,6 +3148,7 @@ class BusinessLogger:
     async def handle_callback_query(self, callback: CallbackQuery) -> None:
         data = callback.data or ""
         user_id = callback.from_user.id
+        self._reset_awaiting_state(user_id)
 
         if data == "sub:menu":
             await callback.answer()
@@ -2175,7 +3174,7 @@ class BusinessLogger:
             await self._edit_or_send(
                 callback,
                 format_main_menu(await self._main_menu_status(user_id)),
-                build_main_keyboard(),
+                self._main_keyboard(user_id),
             )
             return
 
@@ -2194,16 +3193,16 @@ class BusinessLogger:
         """Handle main menu buttons, free days, profile, support and media info."""
         data = callback.data or ""
         user_id = callback.from_user.id
+        # Any menu navigation cancels a pending "send ID/code" input.
+        self._reset_awaiting_state(user_id)
 
         if data == "menu:main":
-            self._awaiting_promo_for.discard(user_id)
-            if user_id == self.owner_id:
-                self._awaiting_grant_for = None
+            self._reset_awaiting_state(user_id)
             await callback.answer()
             await self._edit_or_send(
                 callback,
                 format_main_menu(await self._main_menu_status(user_id)),
-                build_main_keyboard(),
+                self._main_keyboard(user_id),
             )
             return
 
@@ -2221,6 +3220,7 @@ class BusinessLogger:
             self._awaiting_promo_for.discard(user_id)
             if user_id == self.owner_id:
                 self._awaiting_grant_for = None
+                self._awaiting_delete_for = None
             await callback.answer()
             stats = await self.db.get_owner_stats(user_id)
             await self._edit_or_send(
@@ -2239,11 +3239,82 @@ class BusinessLogger:
             self._awaiting_promo_for.add(user_id)
             if user_id == self.owner_id:
                 self._awaiting_grant_for = None
+                self._awaiting_delete_for = None
             await callback.answer()
             await self._edit_or_send(
                 callback,
                 format_profile_promo_prompt(),
                 build_back_keyboard("profile:menu"),
+            )
+            return
+
+        chats_page = parse_owner_chats_page(data)
+        if chats_page is not None:
+            await callback.answer()
+            chats = await self.db.get_owner_chats(user_id)
+            total_chats = len(chats)
+            total_pages = max(
+                1,
+                (total_chats + OWNER_CHATS_PAGE_SIZE - 1) // OWNER_CHATS_PAGE_SIZE,
+            )
+            page = min(chats_page, total_pages - 1)
+            start = page * OWNER_CHATS_PAGE_SIZE
+            page_chats = chats[start : start + OWNER_CHATS_PAGE_SIZE]
+            await self._edit_or_send(
+                callback,
+                format_owner_chats_list(
+                    page_chats,
+                    total_chats=total_chats,
+                    page=page,
+                    total_pages=total_pages,
+                ),
+                build_owner_chats_keyboard(
+                    page_chats, page=page, total_pages=total_pages,
+                ),
+            )
+            return
+
+        chat_payload = parse_owner_chat_payload(data)
+        if chat_payload is not None:
+            chat_id, requested_page = chat_payload
+            await callback.answer()
+            rows, total = await self.db.get_owner_chat_messages_page(
+                user_id,
+                chat_id,
+                limit=OWNER_CHAT_MESSAGES_PAGE_SIZE,
+                offset=requested_page * OWNER_CHAT_MESSAGES_PAGE_SIZE,
+            )
+            total_pages = max(
+                1,
+                (total + OWNER_CHAT_MESSAGES_PAGE_SIZE - 1)
+                // OWNER_CHAT_MESSAGES_PAGE_SIZE,
+            )
+            page = min(requested_page, total_pages - 1)
+            if page != requested_page and total:
+                rows, total = await self.db.get_owner_chat_messages_page(
+                    user_id,
+                    chat_id,
+                    limit=OWNER_CHAT_MESSAGES_PAGE_SIZE,
+                    offset=page * OWNER_CHAT_MESSAGES_PAGE_SIZE,
+                )
+            peer_name = ""
+            if total:
+                for chat in await self.db.get_owner_chats(user_id):
+                    if int(chat["chat_id"]) == chat_id:
+                        peer_name = str(chat.get("peer_name") or "")
+                        break
+            await self._edit_or_send(
+                callback,
+                format_owner_chat_messages(
+                    chat_id,
+                    peer_name=peer_name,
+                    rows=rows,
+                    total=total,
+                    page=page,
+                    total_pages=total_pages,
+                    owner_id=user_id,
+                ),
+                build_owner_chat_keyboard(chat_id, page=page, total_pages=total_pages),
             )
             return
 
@@ -2287,20 +3358,86 @@ class BusinessLogger:
         await callback.answer()
 
     async def handle_admin_callback(self, callback: CallbackQuery) -> None:
-        """Admin-only buttons for granting a subscription by user ID."""
+        """Admin-only buttons: panel, grant subscription, delete user by ID."""
         data = callback.data or ""
         if callback.from_user.id != self.owner_id:
             await callback.answer("Недоступно.", show_alert=True)
             return
 
+        if data == "adm:menu":
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_admin_panel(),
+                build_admin_panel_keyboard(),
+            )
+            return
+
+        if data == "adm:grant":
+            self._reset_awaiting_state(self.owner_id)
+            self._awaiting_grant_for = self.owner_id
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                "🛠 <b>Выдача подписки</b>\n\n"
+                "Введите Telegram ID пользователя (только цифры).\n"
+                "Например: <code>123456789</code>\n\n"
+                "Для отмены: /cancel",
+                build_back_keyboard("adm:menu"),
+            )
+            return
+
+        if data == "adm:delete":
+            self._reset_awaiting_state(self.owner_id)
+            self._awaiting_delete_for = self.owner_id
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                format_admin_delete_prompt(),
+                build_back_keyboard("adm:menu"),
+            )
+            return
+
         if data == "adm:cancel":
-            self._awaiting_grant_for = None
-            self._awaiting_promo_for.discard(self.owner_id)
+            self._reset_awaiting_state(self.owner_id)
             await callback.answer()
             await self._edit_or_send(
                 callback,
                 "❌ Выдача подписки отменена.",
-                build_main_keyboard(),
+                self._main_keyboard(self.owner_id),
+            )
+            return
+
+        if data.startswith("adm:del_exe:"):
+            parsed_delete = parse_admin_delete_payload(data)
+            if parsed_delete is None:
+                await callback.answer(
+                    "Кнопка устарела. Откройте админ-панель заново.",
+                    show_alert=True,
+                )
+                return
+            mode, target_id = parsed_delete
+            await callback.answer()
+            self._reset_awaiting_state(self.owner_id)
+            old_connection_ids = await self.db.get_owner_connection_ids(target_id)
+            counts = await self.db.admin_delete_user(target_id, mode)
+            if mode in {"reset", "all"}:
+                self._expired_notified_at.pop(target_id, None)
+            if mode == "all":
+                for conn_id in old_connection_ids:
+                    self._owner_cache.pop(conn_id, None)
+            logger.info(
+                "Админ %s удалил данные из БД: user=%s mode=%s counts=%s",
+                self.owner_id,
+                target_id,
+                mode,
+                counts,
+            )
+            await self._edit_or_send(
+                callback,
+                format_admin_delete_result(target_id, mode, counts),
+                build_admin_delete_result_keyboard(),
             )
             return
 
@@ -2349,7 +3486,7 @@ class BusinessLogger:
             f"{details}\n\n"
             "Уведомления об удалённых и изменённых сообщениях уже работают.",
             chat_id=target_id,
-            reply_markup=build_main_keyboard(),
+            reply_markup=self._main_keyboard(target_id),
         )
 
         admin_text = (
@@ -2362,7 +3499,9 @@ class BusinessLogger:
                 "\n\n⚠️ <i>Уведомление пользователю не отправлено: "
                 "возможно, он ещё не запускал бота.</i>"
             )
-        await self._edit_or_send(callback, admin_text, build_main_keyboard())
+        await self._edit_or_send(
+            callback, admin_text, self._main_keyboard(self.owner_id)
+        )
 
     async def _send_invoice(self, user_id: int, plan: SubscriptionPlan) -> None:
         payload = f"sub:{plan.id}:{user_id}"
@@ -2457,7 +3596,7 @@ class BusinessLogger:
             f"{status_line}\n\n"
             "Спасибо! Уведомления уже работают.",
             chat_id=user_id,
-            reply_markup=build_main_keyboard(),
+            reply_markup=self._main_keyboard(user_id),
         )
         if user_id != self.owner_id:
             username = (
@@ -2465,13 +3604,16 @@ class BusinessLogger:
                 if message.from_user.username
                 else f"id {user_id}"
             )
-            await self._send_text(
+            admin_text = (
                 "💰 <b>Новый платёж</b>\n\n"
                 f"👤 {html.escape(username)}\n"
                 f"📦 {html.escape(plan.title)} — {plan.stars} ⭐\n"
-                f"{status_line}",
-                chat_id=self.owner_id,
+                f"{status_line}"
             )
+            balance_line = await self._star_balance_line()
+            if balance_line:
+                admin_text += f"\n{balance_line}\n<i>Stars уже зачислены на ваш баланс в Telegram.</i>"
+            await self._send_text(admin_text, chat_id=self.owner_id)
 
     async def handle_business_connection(self, connection: BusinessConnection) -> None:
         previous = await self.db.get_connection(connection.id)
@@ -2500,20 +3642,34 @@ class BusinessLogger:
             await self._send_text(
                 format_welcome(line),
                 chat_id=owner_chat,
-                reply_markup=build_main_keyboard(),
+                reply_markup=self._main_keyboard(connection.user.id),
             )
 
     async def handle_business_message(self, message: Message) -> None:
         owner_user, owner_chat = await self._resolve_owner(message.business_connection_id)
         record = parse_message(message, owner_user)
         await self.db.upsert_message(record)
-        logger.debug(
-            "Сохранено сообщение chat=%s message=%s type=%s owner=%s",
-            record.chat_id,
-            record.message_id,
-            record.msg_type,
-            record.is_owner,
-        )
+        reply = message.reply_to_message
+        if record.msg_type in MEDIA_TYPES or reply is not None:
+            logger.info(
+                "Business-сообщение: chat=%s id=%s type=%s owner=%s reply_to=%s reply_protected=%s",
+                record.chat_id,
+                record.message_id,
+                record.msg_type,
+                record.is_owner,
+                reply.message_id if reply is not None else None,
+                bool(getattr(reply, "has_protected_content", False))
+                if reply is not None
+                else False,
+            )
+        else:
+            logger.debug(
+                "Сохранено сообщение chat=%s message=%s type=%s owner=%s",
+                record.chat_id,
+                record.message_id,
+                record.msg_type,
+                record.is_owner,
+            )
 
         # Owner replied to a message: if the replied media is disappearing
         # (view-once), forward the file to the owner DM.
@@ -2534,7 +3690,10 @@ class BusinessLogger:
         # Self-destructing (view-once) media may not arrive as a separate
         # business_message. Save the replied message now so it is archived too.
         replied_record = parse_message(replied, owner_user)
-        if await self.db.get_message(replied_record.chat_id, replied_record.message_id) is None:
+        stored = await self.db.get_message(
+            replied_record.chat_id, replied_record.message_id
+        )
+        if stored is None:
             await self.db.upsert_message(replied_record)
 
         if not await self._has_access(owner_user):
@@ -2547,7 +3706,9 @@ class BusinessLogger:
         # If Telegram did not include the media in reply_to_message (e.g. it has
         # already disappeared), fall back to the copy stored in SQLite.
         if msg_type not in REPLY_FORWARD_TYPES or not file_id:
-            row = await self.db.get_message(parsed.chat_id, replied.message_id)
+            row = stored or await self.db.get_message(
+                parsed.chat_id, replied.message_id
+            )
             if row is None:
                 return
             if row.get("msg_type") not in REPLY_FORWARD_TYPES or not row.get("file_id"):
@@ -2557,12 +3718,48 @@ class BusinessLogger:
             text = str(row.get("text") or "")
             sender_name = str(row.get("sender_name") or sender_name)
 
-        # Owner replied to media. Only disappearing (view-once) media should be
-        # forwarded. Bot API has no "view once" flag, but regular media can be
-        # re-sent by file_id, while self-destructing/expired media is rejected
-        # by Telegram ("SelfDestructingPhoto", "FILE_REFERENCE_EXPIRED", ...).
-        # Probe silently: a reusable file is deleted right away and not reported.
+        # Telegram marks self-destructing (view-once) messages with
+        # has_protected_content=True. They are not delivered as separate
+        # business_message updates, so they are absent from our DB as well.
+        # Voice notes in particular can be accepted by sendVoice even when
+        # their file_id belongs to a self-destructing file, so the old silent
+        # probe-and-delete trick could swallow a one-time voice message.
+        reply_protected = bool(getattr(replied, "has_protected_content", False))
+        is_disappearing = reply_protected or (
+            stored is None and msg_type == "voice"
+        )
+        logger.info(
+            "Ответ владельца на сообщение %s: type=%s file_id=%s protected=%s stored=%s disappearing=%s",
+            replied.message_id,
+            msg_type,
+            bool(file_id),
+            reply_protected,
+            stored is not None,
+            is_disappearing,
+        )
+
         caption = format_reply_media_caption(msg_type, sender_name, text)
+        if is_disappearing:
+            logger.info(
+                "Исчезающее медиа %s (message_id=%s) — пересылаю файл в ЛС",
+                msg_type,
+                replied.message_id,
+            )
+            await self.send_media_with_fallback(
+                msg_type,
+                file_id,
+                caption,
+                chat_id=owner_chat,
+                missing_note="В сообщении, на которое вы ответили, нет file_id.",
+                failure_note="Не удалось переслать файл из сообщения, на которое вы ответили.",
+            )
+            return
+
+        # Owner replied to regular media. Only disappearing (view-once) media
+        # should be forwarded. Regular media can be re-sent by file_id, while
+        # self-destructing/expired media is rejected by Telegram
+        # ("SelfDestructingPhoto", "FILE_REFERENCE_EXPIRED", ...).
+        # Probe silently: a reusable file is deleted right away and not reported.
         try:
             probe = await self._send_media_file(
                 msg_type,
@@ -2823,7 +4020,11 @@ async def main() -> None:
         logger.error("Некорректный BOT_TOKEN: проверьте значение из @BotFather (%s)", exc)
         raise SystemExit(1) from exc
 
-    db = Database(settings.db_path)
+    db = Database(
+        settings.db_path,
+        turso_url=settings.turso_database_url or None,
+        turso_token=settings.turso_auth_token or None,
+    )
     runner: web.AppRunner | None = None
     self_ping_task: asyncio.Task[None] | None = None
 
@@ -2855,7 +4056,7 @@ async def main() -> None:
             me.username or "?",
             me.id,
             settings.owner_id,
-            settings.db_path,
+            db.label,
         )
         await dispatcher.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
     finally:
