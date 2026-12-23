@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import gzip
 import html
 import json
 import logging
@@ -32,7 +33,7 @@ from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramConflictError
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     BufferedInputFile,
@@ -93,6 +94,18 @@ REFERRAL_BONUS_DAYS = 1
 NEW_USER_TRIAL_DAYS = 7
 OWNER_CHATS_PAGE_SIZE = 6
 OWNER_CHAT_MESSAGES_PAGE_SIZE = 5
+# Subscription expiry reminder: notify once when at most 1 day is left.
+EXPIRY_REMINDER_WINDOW = 24 * 60 * 60
+# How often background jobs (expiry reminders, retention) wake up.
+BACKGROUND_CHECK_INTERVAL = 10 * 60
+MESSAGE_RETENTION_INTERVAL = 6 * 60 * 60
+# Delete saved messages older than this many days; 0 disables cleanup.
+DEFAULT_MESSAGE_RETENTION_DAYS = 30
+# Admin panel lists.
+ADMIN_USERS_PAGE_SIZE = 10
+ADMIN_PAYMENTS_PAGE_SIZE = 10
+# Don't spam the owner: at most one error alert per minute.
+ERROR_ALERT_INTERVAL = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +173,8 @@ class Settings:
     db_path: str
     turso_database_url: str = ""
     turso_auth_token: str = ""
+    log_channel_id: int | None = None
+    message_retention_days: int = DEFAULT_MESSAGE_RETENTION_DAYS
 
 
 def normalize_turso_url(url: str) -> str:
@@ -223,6 +238,30 @@ def load_settings() -> Settings:
     except ValueError as exc:
         raise ValueError(str(exc)) from exc
 
+    log_channel_raw = (os.getenv("LOG_CHANNEL_ID") or "").strip()
+    log_channel_id: int | None = None
+    if log_channel_raw:
+        try:
+            log_channel_id = int(log_channel_raw)
+        except ValueError as exc:
+            raise ValueError(
+                "LOG_CHANNEL_ID должен быть целым числом (ID чата/канала, например -100...)."
+            ) from exc
+        if log_channel_id == 0:
+            raise ValueError("LOG_CHANNEL_ID не может быть 0.")
+
+    retention_raw = (
+        os.getenv("MESSAGE_RETENTION_DAYS") or str(DEFAULT_MESSAGE_RETENTION_DAYS)
+    ).strip()
+    try:
+        message_retention_days = int(retention_raw)
+    except ValueError as exc:
+        raise ValueError("MESSAGE_RETENTION_DAYS должен быть целым числом.") from exc
+    if message_retention_days < 0:
+        raise ValueError(
+            "MESSAGE_RETENTION_DAYS не может быть отрицательным (0 — отключить очистку)."
+        )
+
     return Settings(
         bot_token=bot_token,
         owner_id=owner_id,
@@ -230,6 +269,8 @@ def load_settings() -> Settings:
         db_path=db_path,
         turso_database_url=turso_url,
         turso_auth_token=turso_token,
+        log_channel_id=log_channel_id,
+        message_retention_days=message_retention_days,
     )
 
 
@@ -871,17 +912,32 @@ def format_admin_panel() -> str:
     return (
         "🛠 <b>Админ-панель</b>\n\n"
         "Выберите действие:\n"
+        "• 📊 <b>Статистика</b> — пользователи, подписки, платежи Stars\n"
+        "• 👥 <b>Пользователи</b> — список и карточка пользователя\n"
+        "• 🔍 <b>Поиск пользователя</b> — по ID, @username или имени\n"
+        "• 💳 <b>Платежи</b> — последние оплаты и возвраты\n"
         "• 🎁 <b>Выдать подписку</b> — по Telegram ID\n"
-        "• 🗑 <b>Удалить из БД по ID</b> — сбросить профиль/рефералы, "
-        "удалить переписки или все данные"
+        "• 📝 <b>Выдать свои дни</b> — ID и количество дней\n"
+        "• 🗑 <b>Удалить из БД по ID</b> — сбросить профиль/переписки\n"
+        "• 💾 <b>Бэкап БД</b> — скачать JSON-дамп (.json.gz)"
     )
 
 
 def build_admin_panel_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📊 Статистика", callback_data="adm:stats"),
+                InlineKeyboardButton(text="👥 Пользователи", callback_data="adm:users"),
+            ],
+            [
+                InlineKeyboardButton(text="🔍 Поиск", callback_data="adm:search"),
+                InlineKeyboardButton(text="💳 Платежи", callback_data="adm:payments"),
+            ],
             [InlineKeyboardButton(text="🎁 Выдать подписку", callback_data="adm:grant")],
+            [InlineKeyboardButton(text="📝 Выдать свои дни", callback_data="adm:days")],
             [InlineKeyboardButton(text="🗑 Удалить из БД по ID", callback_data="adm:delete")],
+            [InlineKeyboardButton(text="💾 Бэкап БД", callback_data="adm:backup")],
             [InlineKeyboardButton(text="↩ Назад", callback_data="menu:main")],
         ]
     )
@@ -1209,6 +1265,409 @@ def build_owner_chat_keyboard(
 
 
 # ---------------------------------------------------------------------------
+# Admin panel: stats, users, payments, user card, backup
+# ---------------------------------------------------------------------------
+
+
+def format_subscription_expiring(
+    user_id: int, paid_until: int, *, now: int
+) -> str:
+    remaining = max(0, int(paid_until) - int(now))
+    hours = max(1, (remaining + 3599) // 3600)
+    return (
+        "⏳ <b>Подписка скоро закончится</b>\n\n"
+        f"Доступ к {BRAND_NAME} активен до <b>{format_msk(paid_until)}</b> "
+        f"(осталось около {hours} ч.).\n\n"
+        "Продлите подписку заранее, чтобы уведомления об удалённых и изменённых "
+        "сообщениях не прервались."
+    )
+
+
+def format_channel_message_header(record: ParsedMessage, owner_user: int) -> str:
+    """Header attached to every business message copied to the log channel."""
+    direction = (
+        "📤 <b>Исходящее</b> · владелец"
+        if record.is_owner
+        else "📩 <b>Входящее</b>"
+    )
+    sender = escape_clip(record.sender_name or "—", 80)
+    sender_id = f" · <code>{record.sender_id}</code>" if record.sender_id else ""
+    lines = [
+        f"{direction} · {format_msk_short(record.timestamp)}",
+        f"👤 От: {sender}{sender_id}",
+        f"💬 Чат: <code>{record.chat_id}</code> · сообщение <code>{record.message_id}</code>",
+        f"🔌 Владелец: <code>{owner_user}</code>",
+    ]
+    if record.reply_to_message_id:
+        lines.append(f"↪️ Ответ на: <code>{record.reply_to_message_id}</code>")
+    return "\n".join(lines)
+
+
+def format_admin_stats(stats: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            "📊 <b>Статистика бота</b>",
+            "",
+            "👥 <b>Пользователи</b>",
+            f"Всего: <b>{int(stats.get('users_total', 0))}</b>",
+            f"Сегодня: {int(stats.get('users_today', 0))} · "
+            f"за 7 дней: {int(stats.get('users_week', 0))} · "
+            f"за 30 дней: {int(stats.get('users_month', 0))}",
+            f"Пришли по реферальным ссылкам: {int(stats.get('referrals_total', 0))}",
+            "",
+            "💎 <b>Подписки</b>",
+            f"Активных: <b>{int(stats.get('subs_active', 0))}</b> "
+            f"(навсегда: {int(stats.get('subs_lifetime', 0))})",
+            f"Истекают в ближайшие 24 ч: {int(stats.get('subs_expiring', 0))}",
+            "",
+            "🔌 <b>Подключения</b>",
+            f"Всего: {int(stats.get('connections_total', 0))} · "
+            f"включённых: {int(stats.get('connections_enabled', 0))}",
+            "",
+            "💬 <b>Сообщения</b>",
+            f"Всего сохранено: <b>{int(stats.get('messages_total', 0))}</b> · "
+            f"медиа: {int(stats.get('messages_media', 0))} · "
+            f"удалено собеседником: {int(stats.get('messages_deleted', 0))}",
+            f"За сегодня: {int(stats.get('messages_today', 0))}",
+            "",
+            "⭐ <b>Платежи Stars</b>",
+            f"Оплат: <b>{int(stats.get('payments_count', 0))}</b> на "
+            f"<b>{int(stats.get('payments_stars', 0))}</b> ⭐",
+            f"Покупателей: {int(stats.get('payments_buyers', 0))} · "
+            f"возвратов: {int(stats.get('refunds_count', 0))} на "
+            f"{int(stats.get('refunds_stars', 0))} ⭐",
+            f"Сегодня: {int(stats.get('payments_today_count', 0))} на "
+            f"{int(stats.get('payments_today_stars', 0))} ⭐",
+            "",
+            "🎟 <b>Промокоды</b>",
+            f"Кодов: {int(stats.get('promo_codes_count', 0))} · "
+            f"активаций: {int(stats.get('promo_redemptions_count', 0))}",
+        ]
+    )
+
+
+def _user_display_name(row: dict[str, Any]) -> str:
+    username = str(row.get("username") or "").strip()
+    full_name = str(row.get("full_name") or "").strip()
+    parts: list[str] = []
+    if username:
+        parts.append(f"@{escape_clip(username, 32)}")
+    if full_name:
+        parts.append(escape_clip(full_name, 40))
+    return " · ".join(parts) if parts else "—"
+
+
+def format_admin_users_list(
+    rows: Sequence[dict[str, Any]],
+    *,
+    total: int,
+    page: int,
+    total_pages: int,
+    owner_id: int | None = None,
+) -> str:
+    lines = [
+        "👥 <b>Пользователи бота</b>",
+        "",
+        f"Всего: <b>{total}</b> · страница {page + 1}/{total_pages}",
+        "",
+    ]
+    if not rows:
+        lines.append("Пользователей пока нет.")
+        return "\n".join(lines)
+    start = page * ADMIN_USERS_PAGE_SIZE
+    for index, row in enumerate(rows, start=start + 1):
+        user_id = int(row["user_id"])
+        sub_line = format_subscription_line(
+            user_id,
+            int(row.get("paid_until") or 0),
+            owner_id=owner_id,
+            lifetime=bool(row.get("lifetime")),
+        )
+        lines.append(
+            f"{index}. <code>{user_id}</code> — {_user_display_name(row)}\n"
+            f"   {sub_line} · с {format_msk_short(int(row.get('first_seen_at') or 0))}"
+        )
+    return "\n".join(lines)
+
+
+def build_admin_users_keyboard(
+    rows: Sequence[dict[str, Any]],
+    *,
+    page: int,
+    total_pages: int,
+) -> InlineKeyboardMarkup:
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    for row in rows:
+        user_id = int(row["user_id"])
+        username = str(row.get("username") or "").strip()
+        full_name = str(row.get("full_name") or "").strip()
+        label = username or full_name or f"ID {user_id}"
+        if len(label) > 26:
+            label = label[:25] + "…"
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"👤 {label} · {user_id}",
+                    callback_data=f"adm:user:{user_id}",
+                )
+            ]
+        )
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton(text="⬅ Назад", callback_data=f"adm:users:{page - 1}")
+        )
+    if page + 1 < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="Вперёд ➡", callback_data=f"adm:users:{page + 1}"
+            )
+        )
+    if nav:
+        kb_rows.append(nav)
+    kb_rows.append([InlineKeyboardButton(text="↩ В админ-панель", callback_data="adm:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+def format_admin_search_results(query: str, rows: Sequence[dict[str, Any]]) -> str:
+    lines = [
+        "🔍 <b>Поиск пользователей</b>",
+        "",
+        f"Запрос: <code>{escape_clip(query, 80)}</code>",
+        f"Найдено: <b>{len(rows)}</b>",
+        "",
+    ]
+    for row in rows:
+        user_id = int(row["user_id"])
+        lines.append(f"• <code>{user_id}</code> — {_user_display_name(row)}")
+    return "\n".join(lines)
+
+
+def build_admin_search_results_keyboard(
+    rows: Sequence[dict[str, Any]],
+) -> InlineKeyboardMarkup:
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    for row in rows:
+        user_id = int(row["user_id"])
+        username = str(row.get("username") or "").strip()
+        full_name = str(row.get("full_name") or "").strip()
+        label = username or full_name or f"ID {user_id}"
+        if len(label) > 26:
+            label = label[:25] + "…"
+        kb_rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"👤 {label} · {user_id}",
+                    callback_data=f"adm:user:{user_id}",
+                )
+            ]
+        )
+    kb_rows.append([InlineKeyboardButton(text="↩ В админ-панель", callback_data="adm:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+def format_admin_user_card(
+    user_id: int,
+    info: dict[str, Any],
+    *,
+    owner_id: int | None = None,
+) -> str:
+    user = info.get("user")
+    subscription = info.get("subscription")
+    lines = [
+        "👤 <b>Карточка пользователя</b>",
+        "",
+        f"ID: <code>{user_id}</code>",
+    ]
+    if user is not None:
+        username = str(user.get("username") or "").strip()
+        full_name = str(user.get("full_name") or "").strip()
+        lines.append(f"Ник: {'@' + escape_clip(username, 60) if username else '—'}")
+        lines.append(f"Имя: {escape_clip(full_name, 80) if full_name else '—'}")
+        first_seen = int(user.get("first_seen_at") or 0)
+        if first_seen:
+            lines.append(f"Первый запуск: {format_msk(first_seen)}")
+        referrer_id = user.get("referrer_id")
+        lines.append(
+            f"Пришёл по реферальной ссылке: "
+            f"{f'<code>{int(referrer_id)}</code>' if referrer_id else '—'}"
+        )
+    else:
+        lines.append("Запись в users: <b>нет</b>")
+    lines.append(f"Пригласил пользователей: {int(info.get('referrals_count') or 0)}")
+
+    if subscription is not None:
+        sub_line = format_subscription_line(
+            user_id,
+            int(subscription.get("paid_until") or 0),
+            owner_id=owner_id,
+            lifetime=bool(subscription.get("lifetime")),
+        )
+    else:
+        sub_line = format_subscription_line(user_id, 0, owner_id=owner_id)
+    lines.append(sub_line)
+    lines.append(
+        f"Платежей: {int(info.get('payments_count') or 0)} "
+        f"({int(info.get('payments_stars') or 0)} ⭐)"
+    )
+    lines.append(f"Промокодов использовано: {int(info.get('promo_redemptions') or 0)}")
+    lines.append(
+        f"Подключений: {int(info.get('connections_count') or 0)} · "
+        f"Сообщений: {int(info.get('messages_count') or 0)}"
+    )
+    return "\n".join(lines)
+
+
+def build_admin_user_card_keyboard(
+    user_id: int, info: dict[str, Any]
+) -> InlineKeyboardMarkup:
+    messages_count = int(info.get("messages_count") or 0)
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="🎁 Выдать подписку",
+                    callback_data=f"adm:grant_user:{user_id}",
+                ),
+                InlineKeyboardButton(
+                    text="📝 Выдать дни",
+                    callback_data=f"adm:days_user:{user_id}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="🧹 Сбросить профиль",
+                    callback_data=f"adm:del_exe:reset:{user_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 Удалить переписки ({messages_count})",
+                    callback_data=f"adm:del_exe:messages:{user_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="💥 Удалить всё по ID",
+                    callback_data=f"adm:del_exe:all:{user_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(text="👥 К списку", callback_data="adm:users:0"),
+                InlineKeyboardButton(text="🛠 В админ-панель", callback_data="adm:menu"),
+            ],
+        ]
+    )
+
+
+def format_admin_payments_list(
+    rows: Sequence[dict[str, Any]],
+    *,
+    total: int,
+    page: int,
+    total_pages: int,
+    stats: dict[str, Any],
+) -> str:
+    lines = [
+        "💳 <b>Платежи Stars</b>",
+        "",
+        f"Всего: <b>{total}</b> на <b>{int(stats.get('payments_stars', 0))}</b> ⭐ · "
+        f"страница {page + 1}/{total_pages}",
+        f"Возвратов: {int(stats.get('refunds_count', 0))} на "
+        f"{int(stats.get('refunds_stars', 0))} ⭐",
+        "",
+    ]
+    if not rows:
+        lines.append("Платежей пока нет.")
+        return "\n".join(lines)
+    start = page * ADMIN_PAYMENTS_PAGE_SIZE
+    for index, row in enumerate(rows, start=start + 1):
+        user_id = int(row["user_id"])
+        username = str(row.get("username") or "").strip()
+        buyer = f"@{escape_clip(username, 32)}" if username else f"<code>{user_id}</code>"
+        when = format_msk_short(int(row.get("created_at") or 0))
+        status = (
+            f"↩ возвращён {format_msk_short(int(row['refunded_at']))}"
+            if row.get("refunded_at")
+            else "✅ оплачен"
+        )
+        lines.append(
+            f"{index}. {buyer} (<code>{user_id}</code>) · "
+            f"<b>{int(row.get('stars') or 0)}</b> ⭐ · {escape_clip(str(row.get('plan_id') or ''), 20)}\n"
+            f"   {when} · {status} · <code>{escape_clip(str(row.get('charge_id') or ''), 80)}</code>"
+        )
+    lines.extend(["", "<i>Возврат: <code>/refund CHARGE_ID</code></i>"])
+    return "\n".join(lines)
+
+
+def build_admin_payments_keyboard(
+    *, page: int, total_pages: int
+) -> InlineKeyboardMarkup:
+    kb_rows: list[list[InlineKeyboardButton]] = []
+    nav: list[InlineKeyboardButton] = []
+    if page > 0:
+        nav.append(
+            InlineKeyboardButton(
+                text="⬅ Назад", callback_data=f"adm:payments:{page - 1}"
+            )
+        )
+    if page + 1 < total_pages:
+        nav.append(
+            InlineKeyboardButton(
+                text="Вперёд ➡", callback_data=f"adm:payments:{page + 1}"
+            )
+        )
+    if nav:
+        kb_rows.append(nav)
+    kb_rows.append([InlineKeyboardButton(text="↩ В админ-панель", callback_data="adm:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=kb_rows)
+
+
+def parse_admin_users_page(payload: str | None) -> int | None:
+    parts = (payload or "").split(":")
+    if len(parts) == 2 and parts == ["adm", "users"]:
+        return 0
+    if len(parts) == 3 and parts[0] == "adm" and parts[1] == "users":
+        if parts[2].isascii() and parts[2].isdigit():
+            return int(parts[2])
+    return None
+
+
+def parse_admin_payments_page(payload: str | None) -> int | None:
+    parts = (payload or "").split(":")
+    if len(parts) == 2 and parts == ["adm", "payments"]:
+        return 0
+    if len(parts) == 3 and parts[0] == "adm" and parts[1] == "payments":
+        if parts[2].isascii() and parts[2].isdigit():
+            return int(parts[2])
+    return None
+
+
+def parse_admin_user_id(payload: str | None) -> int | None:
+    """Parse ``adm:user:<id>`` into a Telegram user ID."""
+    parts = (payload or "").split(":")
+    if len(parts) != 3 or parts[0] != "adm" or parts[1] != "user":
+        return None
+    raw = parts[2]
+    if not (raw.isascii() and raw.isdigit()):
+        return None
+    user_id = int(raw)
+    return user_id if user_id > 0 else None
+
+
+def parse_admin_user_action(payload: str | None, action: str) -> int | None:
+    """Parse ``adm:<action>:<user_id>`` for admin card actions."""
+    parts = (payload or "").split(":")
+    if len(parts) != 3 or parts[0] != "adm" or parts[1] != action:
+        return None
+    raw = parts[2]
+    if not (raw.isascii() and raw.isdigit()):
+        return None
+    user_id = int(raw)
+    return user_id if user_id > 0 else None
+
+
+# ---------------------------------------------------------------------------
 # SQLite storage
 # ---------------------------------------------------------------------------
 
@@ -1247,7 +1706,8 @@ CREATE TABLE IF NOT EXISTS subscriptions (
     user_id INTEGER PRIMARY KEY,
     paid_until INTEGER NOT NULL DEFAULT 0,
     lifetime INTEGER NOT NULL DEFAULT 0,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    expiry_notified_for INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS payments (
@@ -1264,7 +1724,9 @@ CREATE TABLE IF NOT EXISTS payments (
 CREATE TABLE IF NOT EXISTS users (
     user_id INTEGER PRIMARY KEY,
     first_seen_at INTEGER NOT NULL,
-    referrer_id INTEGER
+    referrer_id INTEGER,
+    username TEXT NOT NULL DEFAULT '',
+    full_name TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS promo_codes (
@@ -1601,6 +2063,10 @@ class Database:
             await self._conn.execute(
                 "ALTER TABLE subscriptions ADD COLUMN lifetime INTEGER NOT NULL DEFAULT 0"
             )
+        if "expiry_notified_for" not in columns:
+            await self._conn.execute(
+                "ALTER TABLE subscriptions ADD COLUMN expiry_notified_for INTEGER NOT NULL DEFAULT 0"
+            )
 
         cursor = await self._conn.execute("PRAGMA table_info(payments)")
         payment_columns = {row["name"] for row in await cursor.fetchall()}
@@ -1608,6 +2074,18 @@ class Database:
         if "refunded_at" not in payment_columns:
             await self._conn.execute(
                 "ALTER TABLE payments ADD COLUMN refunded_at INTEGER"
+            )
+
+        cursor = await self._conn.execute("PRAGMA table_info(users)")
+        user_columns = {row["name"] for row in await cursor.fetchall()}
+        await cursor.close()
+        if "username" not in user_columns:
+            await self._conn.execute(
+                "ALTER TABLE users ADD COLUMN username TEXT NOT NULL DEFAULT ''"
+            )
+        if "full_name" not in user_columns:
+            await self._conn.execute(
+                "ALTER TABLE users ADD COLUMN full_name TEXT NOT NULL DEFAULT ''"
             )
 
     async def close(self) -> None:
@@ -1690,18 +2168,42 @@ class Database:
         user_id: int,
         referrer_id: int | None = None,
         now: int | None = None,
+        username: str | None = None,
+        full_name: str | None = None,
     ) -> bool:
-        """Remember the first /start of a user; return ``True`` if newly seen."""
+        """Remember the first /start of a user; return ``True`` if newly seen.
+
+        Optional profile fields (username/full_name) are kept fresh so the
+        admin panel can find users by @username or name.
+        """
         timestamp = int(time.time()) if now is None else now
+        clean_username = (username or "").strip().lstrip("@")[:64]
+        clean_full_name = (full_name or "").strip()[:128]
         cursor = await self.conn.execute(
             """
-            INSERT OR IGNORE INTO users (user_id, first_seen_at, referrer_id)
-            VALUES (?, ?, ?)
+            INSERT OR IGNORE INTO users (
+                user_id, first_seen_at, referrer_id, username, full_name
+            )
+            VALUES (?, ?, ?, ?, ?)
             """,
-            (user_id, timestamp, referrer_id),
+            (user_id, timestamp, referrer_id, clean_username, clean_full_name),
         )
         inserted = cursor.rowcount > 0
         await cursor.close()
+        if not inserted and (clean_username or clean_full_name):
+            await self.conn.execute(
+                """
+                UPDATE users
+                SET username = CASE WHEN ? != '' THEN ? ELSE username END,
+                    full_name = CASE WHEN ? != '' THEN ? ELSE full_name END
+                WHERE user_id = ?
+                """,
+                (
+                    clean_username, clean_username,
+                    clean_full_name, clean_full_name,
+                    user_id,
+                ),
+            )
         await self.conn.commit()
         return inserted
 
@@ -2283,6 +2785,245 @@ class Database:
         )
         await self.conn.commit()
 
+    # ----- backup, admin stats, user search, expiry, retention -------------
+
+    BACKUP_TABLES = (
+        "users",
+        "business_connections",
+        "messages",
+        "subscriptions",
+        "payments",
+        "promo_codes",
+        "promo_redemptions",
+    )
+
+    async def export_backup(self) -> dict[str, Any]:
+        """Return a JSON-serialisable dump of every table."""
+        tables: dict[str, list[dict[str, Any]]] = {}
+        for table in self.BACKUP_TABLES:
+            cursor = await self.conn.execute(f"SELECT * FROM {table}")
+            rows = [dict(row) for row in await cursor.fetchall()]
+            await cursor.close()
+            tables[table] = rows
+        return {
+            "format": "dialog-safe-backup-v1",
+            "exported_at": int(time.time()),
+            "tables": tables,
+        }
+
+    async def get_admin_stats(self, now: int | None = None) -> dict[str, int]:
+        """Aggregate metrics for the admin panel (no personal data)."""
+        timestamp = int(time.time()) if now is None else now
+        msk_now = datetime.fromtimestamp(timestamp, MSK)
+        day_start = int(
+            msk_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        )
+        week_start = timestamp - 7 * 86400
+        month_start = timestamp - 30 * 86400
+
+        async def scalar(sql: str, params: Sequence[Any] = ()) -> int:
+            cursor = await self.conn.execute(sql, tuple(params))
+            row = await cursor.fetchone()
+            await cursor.close()
+            if row is None:
+                return 0
+            value = row[0] if not isinstance(row, dict) else next(iter(row.values()))
+            return int(value or 0)
+
+        stats = {
+            "users_total": await scalar("SELECT COUNT(*) FROM users"),
+            "users_today": await scalar(
+                "SELECT COUNT(*) FROM users WHERE first_seen_at >= ?", (day_start,)
+            ),
+            "users_week": await scalar(
+                "SELECT COUNT(*) FROM users WHERE first_seen_at >= ?", (week_start,)
+            ),
+            "users_month": await scalar(
+                "SELECT COUNT(*) FROM users WHERE first_seen_at >= ?", (month_start,)
+            ),
+            "referrals_total": await scalar(
+                "SELECT COUNT(*) FROM users WHERE referrer_id IS NOT NULL"
+            ),
+            "connections_total": await scalar(
+                "SELECT COUNT(*) FROM business_connections"
+            ),
+            "connections_enabled": await scalar(
+                "SELECT COUNT(*) FROM business_connections WHERE is_enabled = 1"
+            ),
+            "messages_total": await scalar("SELECT COUNT(*) FROM messages"),
+            "messages_media": await scalar(
+                "SELECT COUNT(*) FROM messages WHERE msg_type != ?", (TEXT_TYPE,)
+            ),
+            "messages_deleted": await scalar(
+                "SELECT COUNT(*) FROM messages WHERE is_deleted = 1"
+            ),
+            "messages_today": await scalar(
+                "SELECT COUNT(*) FROM messages WHERE created_at >= ?", (day_start,)
+            ),
+            "subs_active": await scalar(
+                "SELECT COUNT(*) FROM subscriptions "
+                "WHERE lifetime = 1 OR paid_until > ?",
+                (timestamp,),
+            ),
+            "subs_lifetime": await scalar(
+                "SELECT COUNT(*) FROM subscriptions WHERE lifetime = 1"
+            ),
+            "subs_expiring": await scalar(
+                "SELECT COUNT(*) FROM subscriptions "
+                "WHERE lifetime = 0 AND paid_until > ? AND paid_until <= ?",
+                (timestamp, timestamp + EXPIRY_REMINDER_WINDOW),
+            ),
+            "payments_count": await scalar("SELECT COUNT(*) FROM payments"),
+            "payments_stars": await scalar(
+                "SELECT COALESCE(SUM(stars), 0) FROM payments"
+            ),
+            "payments_buyers": await scalar(
+                "SELECT COUNT(DISTINCT user_id) FROM payments"
+            ),
+            "payments_today_count": await scalar(
+                "SELECT COUNT(*) FROM payments WHERE created_at >= ?", (day_start,)
+            ),
+            "payments_today_stars": await scalar(
+                "SELECT COALESCE(SUM(stars), 0) FROM payments WHERE created_at >= ?",
+                (day_start,),
+            ),
+            "refunds_count": await scalar(
+                "SELECT COUNT(*) FROM payments WHERE refunded_at IS NOT NULL"
+            ),
+            "refunds_stars": await scalar(
+                "SELECT COALESCE(SUM(stars), 0) FROM payments "
+                "WHERE refunded_at IS NOT NULL"
+            ),
+            "promo_codes_count": await scalar("SELECT COUNT(*) FROM promo_codes"),
+            "promo_redemptions_count": await scalar(
+                "SELECT COUNT(*) FROM promo_redemptions"
+            ),
+        }
+        return stats
+
+    async def get_users_page(
+        self, *, limit: int, offset: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Newest-first page of registered users with their subscription."""
+        cursor = await self.conn.execute("SELECT COUNT(*) AS cnt FROM users")
+        row = await cursor.fetchone()
+        await cursor.close()
+        total = int(row["cnt"]) if row is not None else 0
+        if total == 0:
+            return [], 0
+        cursor = await self.conn.execute(
+            """
+            SELECT u.user_id, u.first_seen_at, u.referrer_id, u.username, u.full_name,
+                   s.paid_until, s.lifetime
+            FROM users u
+            LEFT JOIN subscriptions s ON s.user_id = u.user_id
+            ORDER BY u.first_seen_at DESC, u.user_id ASC
+            LIMIT ? OFFSET ?
+            """,
+            (int(limit), int(offset)),
+        )
+        rows = [dict(row) for row in await cursor.fetchall()]
+        await cursor.close()
+        return rows, total
+
+    async def find_users(self, query: str, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Find users by numeric ID, @username/username or name substring."""
+        raw = (query or "").strip()
+        if not raw:
+            return []
+        base_sql = """
+            SELECT u.user_id, u.first_seen_at, u.referrer_id, u.username, u.full_name,
+                   s.paid_until, s.lifetime
+            FROM users u
+            LEFT JOIN subscriptions s ON s.user_id = u.user_id
+        """
+        if raw.isdigit():
+            cursor = await self.conn.execute(
+                base_sql + " WHERE u.user_id = ? LIMIT ?",
+                (int(raw), int(limit)),
+            )
+        else:
+            term = raw.lstrip("@").strip()
+            if not term:
+                return []
+            like = f"%{term}%"
+            cursor = await self.conn.execute(
+                base_sql
+                + " WHERE u.username LIKE ? COLLATE NOCASE"
+                  " OR u.full_name LIKE ? COLLATE NOCASE"
+                  " ORDER BY u.first_seen_at DESC LIMIT ?",
+                (like, like, int(limit)),
+            )
+        rows = [dict(row) for row in await cursor.fetchall()]
+        await cursor.close()
+        return rows
+
+    async def get_payments_page(
+        self, *, limit: int, offset: int
+    ) -> tuple[list[dict[str, Any]], int]:
+        """Newest-first page of Star payments with buyer profile info."""
+        cursor = await self.conn.execute("SELECT COUNT(*) AS cnt FROM payments")
+        row = await cursor.fetchone()
+        await cursor.close()
+        total = int(row["cnt"]) if row is not None else 0
+        if total == 0:
+            return [], 0
+        cursor = await self.conn.execute(
+            """
+            SELECT p.*, u.username, u.full_name
+            FROM payments p
+            LEFT JOIN users u ON u.user_id = p.user_id
+            ORDER BY p.created_at DESC, p.charge_id ASC
+            LIMIT ? OFFSET ?
+            """,
+            (int(limit), int(offset)),
+        )
+        rows = [dict(row) for row in await cursor.fetchall()]
+        await cursor.close()
+        return rows, total
+
+    async def get_expiring_subscriptions(
+        self,
+        *,
+        now: int | None = None,
+        window: int = EXPIRY_REMINDER_WINDOW,
+    ) -> list[dict[str, Any]]:
+        """Active timed subscriptions expiring within ``window`` and not reminded yet."""
+        timestamp = int(time.time()) if now is None else now
+        cursor = await self.conn.execute(
+            """
+            SELECT user_id, paid_until FROM subscriptions
+            WHERE lifetime = 0
+              AND paid_until > ?
+              AND paid_until <= ?
+              AND expiry_notified_for != paid_until
+            ORDER BY paid_until ASC, user_id ASC
+            """,
+            (timestamp, timestamp + int(window)),
+        )
+        rows = [dict(row) for row in await cursor.fetchall()]
+        await cursor.close()
+        return rows
+
+    async def mark_expiry_notified(self, user_id: int, paid_until: int) -> None:
+        await self.conn.execute(
+            "UPDATE subscriptions SET expiry_notified_for = ? "
+            "WHERE user_id = ? AND paid_until = ?",
+            (int(paid_until), user_id, int(paid_until)),
+        )
+        await self.conn.commit()
+
+    async def delete_old_messages(self, cutoff: int) -> int:
+        """Delete saved messages created before ``cutoff`` (Unix timestamp)."""
+        async with self._delete_lock:
+            cursor = await self.conn.execute(
+                "DELETE FROM messages WHERE created_at < ?", (int(cutoff),)
+            )
+            deleted = int(cursor.rowcount or 0)
+            await cursor.close()
+            await self.conn.commit()
+        return deleted
+
 
 # ---------------------------------------------------------------------------
 # Bot handlers
@@ -2298,6 +3039,7 @@ class BusinessLogger:
         db: Database,
         owner_id: int,
         bot_username: str = "",
+        log_channel_id: int | None = None,
     ) -> None:
         self.bot = bot
         self.db = db
@@ -2306,6 +3048,8 @@ class BusinessLogger:
         self.owner_id = owner_id
         # Used for referral links in the "Бесплатные дни" section.
         self.bot_username = (bot_username or "").strip().lstrip("@")
+        # Supergroup/channel where a copy of every business message is posted.
+        self.log_channel_id = log_channel_id
         # connection_id -> (owner user id, owner DM chat id)
         self._owner_cache: dict[str, tuple[int, int]] = {}
         # user_id -> timestamp of the last "subscription required" notice
@@ -2314,12 +3058,20 @@ class BusinessLogger:
         self._awaiting_grant_for: int | None = None
         # Admin ID waiting for a user ID to delete from the DB via the admin panel.
         self._awaiting_delete_for: int | None = None
+        # Admin ID waiting for a search query (ID or @username).
+        self._awaiting_search_for: int | None = None
+        # Admin ID waiting for "ID DAYS" (or just DAYS when target is prefilled).
+        self._awaiting_days_for: int | None = None
+        self._awaiting_days_target: int | None = None
+        # Rate limit for unhandled error alerts to the owner.
+        self._last_error_alert_at = 0
         # Users who pressed "Использовать промокод" and should send the code next.
         self._awaiting_promo_for: set[int] = set()
         self.router = Router(name="business_logger")
         self.router.message.register(self.handle_successful_payment, F.successful_payment)
         self.router.message.register(self.handle_start, CommandStart())
         self.router.message.register(self.handle_grant_command, Command("grant", "admin"))
+        self.router.message.register(self.handle_backup_command, Command("backup"))
         self.router.message.register(self.handle_stars_command, Command("stars", "balance"))
         self.router.message.register(
             self.handle_paysupport_command, Command("paysupport", "support")
@@ -2692,7 +3444,12 @@ class BusinessLogger:
             referrer_id = parse_telegram_user_id(payload[4:])
             if referrer_id == user_id:
                 referrer_id = None
-        is_new = await self.db.register_user(user_id, referrer_id=referrer_id)
+        is_new = await self.db.register_user(
+            user_id,
+            referrer_id=referrer_id,
+            username=message.from_user.username,
+            full_name=message.from_user.full_name,
+        )
         trial_days = 0
         if is_new:
             # One-time 7-day trial for each new user. The users table row makes
@@ -2848,11 +3605,80 @@ class BusinessLogger:
         )
         await self._send_text("\n".join(lines), chat_id=self.owner_id)
 
+    async def alert_owner(self, text: str) -> None:
+        """Send a service alert (HTML) to the primary owner's DM."""
+        await self._send_text(
+            f"🔔 <b>{BRAND_NAME}</b>\n\n{text}", chat_id=self.owner_id
+        )
+
+    async def handle_backup_command(self, message: Message) -> None:
+        """/backup — owner receives a gzipped JSON dump of every table."""
+        if message.from_user is None or message.from_user.id != self.owner_id:
+            return
+        self._reset_awaiting_state(self.owner_id)
+        await self._send_backup(chat_id=self.owner_id)
+
+    async def _send_backup(self, chat_id: int) -> bool:
+        try:
+            data = await self.db.export_backup()
+        except Exception:
+            logger.exception("Не удалось выгрузить бэкап БД")
+            await self._send_text(
+                "❌ Не удалось сформировать бэкап БД. Подробности в логах.",
+                chat_id=chat_id,
+            )
+            return False
+        raw = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        packed = gzip.compress(raw, compresslevel=6)
+        stamp = datetime.now(MSK).strftime("%Y%m%d-%H%M%S")
+        filename = f"dialog-safe-backup-{stamp}.json.gz"
+        counts = {name: len(rows) for name, rows in data["tables"].items()}
+        caption = (
+            "💾 <b>Бэкап БД</b>\n"
+            f"Файл: <code>{filename}</code>\n"
+            f"Размер: {len(packed)} байт\n"
+            f"Пользователей: {counts.get('users', 0)} · "
+            f"подключений: {counts.get('business_connections', 0)} · "
+            f"сообщений: {counts.get('messages', 0)} · "
+            f"платежей: {counts.get('payments', 0)}"
+        )
+        try:
+            await self.bot.send_document(
+                chat_id=chat_id,
+                document=BufferedInputFile(packed, filename=filename),
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+        except Exception:
+            logger.exception("Не удалось отправить бэкап в чат %s", chat_id)
+            await self._send_text(
+                "❌ Не удалось отправить файл бэкапа "
+                "(возможно, он слишком большой). Подробности в логах.",
+                chat_id=chat_id,
+            )
+            return False
+        logger.info(
+            "Бэкап БД отправлен в чат %s: файл %s (%s байт), строк: %s",
+            chat_id,
+            filename,
+            len(packed),
+            counts,
+        )
+        return True
+
     async def handle_admin_grant_user_id(self, message: Message) -> None:
-        """Handle plain text input: admin's target ID or a promo code."""
+        """Handle plain text input: admin's target ID/search/days or a promo code."""
         if message.from_user is None:
             return
         user_id = message.from_user.id
+        if user_id == self.owner_id and self._awaiting_search_for == self.owner_id:
+            await self._handle_admin_search_input(message.text)
+            return
+        if user_id == self.owner_id and self._awaiting_days_for == self.owner_id:
+            await self._handle_admin_days_input(
+                message.text, self._awaiting_days_target
+            )
+            return
         if user_id == self.owner_id and self._awaiting_delete_for == self.owner_id:
             target_id = parse_telegram_user_id(message.text)
             if target_id is None:
@@ -2879,6 +3705,167 @@ class BusinessLogger:
             return
         if user_id in self._awaiting_promo_for:
             await self._redeem_promo_code(user_id, message.text)
+
+    async def _handle_admin_search_input(self, raw_text: str | None) -> None:
+        self._reset_awaiting_state(self.owner_id)
+        query = (raw_text or "").strip()
+        if not query:
+            await self._send_admin_search_prompt()
+            return
+        rows = await self.db.find_users(query)
+        if not rows:
+            await self._send_text(
+                "🔍 <b>Поиск пользователей</b>\n\n"
+                f"Запрос: <code>{escape_clip(query, 80)}</code>\n\n"
+                "Ничего не найдено.",
+                chat_id=self.owner_id,
+                reply_markup=build_back_keyboard("adm:menu"),
+            )
+            return
+        if len(rows) == 1:
+            target_id = int(rows[0]["user_id"])
+            info = await self.db.get_user_admin_info(target_id)
+            await self._send_text(
+                format_admin_user_card(target_id, info, owner_id=self.owner_id),
+                chat_id=self.owner_id,
+                reply_markup=build_admin_user_card_keyboard(target_id, info),
+            )
+            return
+        await self._send_text(
+            format_admin_search_results(query, rows),
+            chat_id=self.owner_id,
+            reply_markup=build_admin_search_results_keyboard(rows),
+        )
+
+    async def _send_admin_search_prompt(self) -> None:
+        self._awaiting_search_for = self.owner_id
+        await self._send_text(
+            "🔍 <b>Поиск пользователей</b>\n\n"
+            "Отправьте Telegram ID, @username или часть имени.\n"
+            "Например: <code>123456789</code> или <code>@ivan</code>\n\n"
+            "Для отмены: /cancel",
+            chat_id=self.owner_id,
+            reply_markup=build_back_keyboard("adm:menu"),
+        )
+
+    async def _send_admin_days_prompt(self, target_id: int | None = None) -> None:
+        self._awaiting_days_for = self.owner_id
+        self._awaiting_days_target = target_id
+        if target_id is None:
+            text = (
+                "📝 <b>Выдать дни подписки</b>\n\n"
+                "Отправьте: <code>ID ДНИ</code> или <code>ID forever</code>\n"
+                "Например: <code>123456789 7</code>\n\n"
+                "Для отмены: /cancel"
+            )
+        else:
+            text = (
+                "📝 <b>Выдать дни подписки</b>\n\n"
+                f"Пользователь: <code>{target_id}</code>\n"
+                "Отправьте количество дней (1–3650) или <code>forever</code>.\n\n"
+                "Для отмены: /cancel"
+            )
+        await self._send_text(
+            text,
+            chat_id=self.owner_id,
+            reply_markup=build_back_keyboard("adm:menu"),
+        )
+
+    async def _handle_admin_days_input(
+        self, raw_text: str | None, target_hint: int | None
+    ) -> None:
+        self._reset_awaiting_state(self.owner_id)
+        parts = (raw_text or "").split()
+        if target_hint is not None:
+            if len(parts) != 1:
+                await self._send_text(
+                    "❌ Отправьте только количество дней (например <code>7</code>) "
+                    "или <code>forever</code>.\n\nДля отмены: /cancel",
+                    chat_id=self.owner_id,
+                    reply_markup=build_back_keyboard("adm:menu"),
+                )
+                return
+            target_id = target_hint
+            term = parts[0].lower()
+        else:
+            if len(parts) != 2:
+                await self._send_text(
+                    "❌ Отправьте: <code>ID ДНИ</code> или <code>ID forever</code>.\n"
+                    "Например: <code>123456789 7</code>\n\nДля отмены: /cancel",
+                    chat_id=self.owner_id,
+                    reply_markup=build_back_keyboard("adm:menu"),
+                )
+                return
+            target_id = parse_telegram_user_id(parts[0])
+            term = parts[1].lower()
+            if target_id is None:
+                await self._send_text(
+                    "❌ Некорректный ID. Отправьте положительное число цифрами.\n\n"
+                    "Для отмены: /cancel",
+                    chat_id=self.owner_id,
+                )
+                return
+        if term in {"forever", "навсегда", "inf", "∞"}:
+            forever = True
+            days = 0
+            title = "Навсегда"
+        elif term.isdigit() and 0 < int(term) <= 3650:
+            forever = False
+            days = int(term)
+            title = f"{days} дн."
+        else:
+            await self._send_text(
+                "❌ Срок: целое число дней от 1 до 3650 или <code>forever</code>.\n\n"
+                "Для отмены: /cancel",
+                chat_id=self.owner_id,
+                reply_markup=build_back_keyboard("adm:menu"),
+            )
+            return
+        paid_until, lifetime = await self.db.grant_subscription(
+            user_id=target_id,
+            plan_id="forever" if forever else f"adm_days_{days}",
+            days=days,
+            forever=forever,
+        )
+        self._expired_notified_at.pop(target_id, None)
+        status_line = format_subscription_line(
+            target_id,
+            paid_until,
+            owner_id=self.owner_id,
+            lifetime=lifetime,
+        )
+        logger.info(
+            "Админ %s выдал подписку вручную: user=%s days=%s forever=%s lifetime=%s paid_until=%s",
+            self.owner_id,
+            target_id,
+            days,
+            forever,
+            lifetime,
+            paid_until,
+        )
+        details = f"📦 Тариф: <b>{html.escape(title)}</b>\n{status_line}"
+        notified = await self._send_text(
+            "🎁 <b>Вам активирована подписка!</b>\n\n"
+            f"{details}\n\n"
+            "Уведомления об удалённых и изменённых сообщениях уже работают.",
+            chat_id=target_id,
+            reply_markup=self._main_keyboard(target_id),
+        )
+        admin_text = (
+            "✅ <b>Подписка начислена</b>\n\n"
+            f"👤 ID: <code>{target_id}</code>\n"
+            f"{details}"
+        )
+        if not notified:
+            admin_text += (
+                "\n\n⚠️ <i>Уведомление пользователю не отправлено: "
+                "возможно, он ещё не запускал бота.</i>"
+            )
+        await self._send_text(
+            admin_text,
+            chat_id=self.owner_id,
+            reply_markup=self._main_keyboard(self.owner_id),
+        )
 
     async def _send_admin_user_card(self, target_id: int, chat_id: int) -> None:
         info = await self.db.get_user_admin_info(target_id)
@@ -2934,20 +3921,28 @@ class BusinessLogger:
         if message.from_user is None:
             return
         user_id = message.from_user.id
-        cancelled_grant = False
-        cancelled_delete = False
-        if user_id == self.owner_id and self._awaiting_grant_for == self.owner_id:
-            self._awaiting_grant_for = None
-            cancelled_grant = True
-        if user_id == self.owner_id and self._awaiting_delete_for == self.owner_id:
-            self._awaiting_delete_for = None
-            cancelled_delete = True
+        cancelled_grant = (
+            user_id == self.owner_id and self._awaiting_grant_for == self.owner_id
+        )
+        cancelled_delete = (
+            user_id == self.owner_id and self._awaiting_delete_for == self.owner_id
+        )
+        cancelled_search = (
+            user_id == self.owner_id and self._awaiting_search_for == self.owner_id
+        )
+        cancelled_days = (
+            user_id == self.owner_id and self._awaiting_days_for == self.owner_id
+        )
         cancelled_promo = user_id in self._awaiting_promo_for
-        self._awaiting_promo_for.discard(user_id)
+        self._reset_awaiting_state(user_id)
         if cancelled_grant:
             await self._send_text("❌ Выдача подписки отменена.", chat_id=user_id)
         elif cancelled_delete:
             await self._send_text("❌ Удаление из БД отменено.", chat_id=user_id)
+        elif cancelled_search:
+            await self._send_text("❌ Поиск отменён.", chat_id=user_id)
+        elif cancelled_days:
+            await self._send_text("❌ Выдача дней отменена.", chat_id=user_id)
         elif cancelled_promo:
             await self._send_text("❌ Ввод промокода отменён.", chat_id=user_id)
 
@@ -2976,6 +3971,9 @@ class BusinessLogger:
         if user_id == self.owner_id:
             self._awaiting_grant_for = None
             self._awaiting_delete_for = None
+            self._awaiting_search_for = None
+            self._awaiting_days_for = None
+            self._awaiting_days_target = None
 
     async def handle_refund_command(self, message: Message) -> None:
         """/refund <charge_id> — admin refunds a Stars payment via Telegram."""
@@ -3364,6 +4362,138 @@ class BusinessLogger:
             await callback.answer("Недоступно.", show_alert=True)
             return
 
+        if data == "adm:stats":
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            stats = await self.db.get_admin_stats()
+            await self._edit_or_send(
+                callback,
+                format_admin_stats(stats),
+                build_back_keyboard("adm:menu"),
+            )
+            return
+
+        if data == "adm:backup":
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            await self._edit_or_send(
+                callback,
+                "💾 <b>Бэкап БД</b>\n\nФормирую и отправляю файл…",
+                build_back_keyboard("adm:menu"),
+            )
+            await self._send_backup(chat_id=self.owner_id)
+            return
+
+        if data == "adm:search":
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            await self._send_admin_search_prompt()
+            return
+
+        if data == "adm:days":
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            await self._send_admin_days_prompt(None)
+            return
+
+        users_page = parse_admin_users_page(data)
+        if users_page is not None:
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            rows, total = await self.db.get_users_page(
+                limit=ADMIN_USERS_PAGE_SIZE,
+                offset=users_page * ADMIN_USERS_PAGE_SIZE,
+            )
+            total_pages = max(
+                1,
+                (total + ADMIN_USERS_PAGE_SIZE - 1) // ADMIN_USERS_PAGE_SIZE,
+            )
+            page = min(users_page, total_pages - 1)
+            if page != users_page and total:
+                rows, total = await self.db.get_users_page(
+                    limit=ADMIN_USERS_PAGE_SIZE,
+                    offset=page * ADMIN_USERS_PAGE_SIZE,
+                )
+            await self._edit_or_send(
+                callback,
+                format_admin_users_list(
+                    rows,
+                    total=total,
+                    page=page,
+                    total_pages=total_pages,
+                    owner_id=self.owner_id,
+                ),
+                build_admin_users_keyboard(
+                    rows, page=page, total_pages=total_pages
+                ),
+            )
+            return
+
+        payments_page = parse_admin_payments_page(data)
+        if payments_page is not None:
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            rows, total = await self.db.get_payments_page(
+                limit=ADMIN_PAYMENTS_PAGE_SIZE,
+                offset=payments_page * ADMIN_PAYMENTS_PAGE_SIZE,
+            )
+            total_pages = max(
+                1,
+                (total + ADMIN_PAYMENTS_PAGE_SIZE - 1) // ADMIN_PAYMENTS_PAGE_SIZE,
+            )
+            page = min(payments_page, total_pages - 1)
+            if page != payments_page and total:
+                rows, total = await self.db.get_payments_page(
+                    limit=ADMIN_PAYMENTS_PAGE_SIZE,
+                    offset=page * ADMIN_PAYMENTS_PAGE_SIZE,
+                )
+            stats = await self.db.get_admin_stats()
+            await self._edit_or_send(
+                callback,
+                format_admin_payments_list(
+                    rows,
+                    total=total,
+                    page=page,
+                    total_pages=total_pages,
+                    stats=stats,
+                ),
+                build_admin_payments_keyboard(page=page, total_pages=total_pages),
+            )
+            return
+
+        card_user_id = parse_admin_user_id(data)
+        if card_user_id is not None:
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            info = await self.db.get_user_admin_info(card_user_id)
+            await self._edit_or_send(
+                callback,
+                format_admin_user_card(
+                    card_user_id, info, owner_id=self.owner_id
+                ),
+                build_admin_user_card_keyboard(card_user_id, info),
+            )
+            return
+
+        grant_user_id = parse_admin_user_action(data, "grant_user")
+        if grant_user_id is not None:
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            status_line = await self._subscription_line(grant_user_id)
+            await self._edit_or_send(
+                callback,
+                format_admin_grant_menu(grant_user_id, status_line),
+                build_admin_grant_keyboard(grant_user_id),
+            )
+            return
+
+        days_user_id = parse_admin_user_action(data, "days_user")
+        if days_user_id is not None:
+            self._reset_awaiting_state(self.owner_id)
+            await callback.answer()
+            await self._send_admin_days_prompt(days_user_id)
+            return
+
         if data == "adm:menu":
             self._reset_awaiting_state(self.owner_id)
             await callback.answer()
@@ -3649,6 +4779,8 @@ class BusinessLogger:
         owner_user, owner_chat = await self._resolve_owner(message.business_connection_id)
         record = parse_message(message, owner_user)
         await self.db.upsert_message(record)
+        if self.log_channel_id is not None:
+            await self.forward_business_message_to_channel(record, owner_user)
         reply = message.reply_to_message
         if record.msg_type in MEDIA_TYPES or reply is not None:
             logger.info(
@@ -3675,6 +4807,39 @@ class BusinessLogger:
         # (view-once), forward the file to the owner DM.
         if record.is_owner and message.reply_to_message is not None:
             await self.forward_replied_media(message, record, owner_user, owner_chat)
+
+    async def forward_business_message_to_channel(
+        self, record: ParsedMessage, owner_user: int
+    ) -> bool:
+        """Post a copy of a business message to the configured log channel.
+
+        Messages are sent by the bot, so it must be an administrator of the
+        supergroup/channel with permission to send messages (and media).
+        Errors are logged and never interrupt saving the message.
+        """
+        channel_id = self.log_channel_id
+        if channel_id is None:
+            return False
+        header = format_channel_message_header(record, owner_user)
+        content = str(record.text or "").strip()
+        if record.msg_type in MEDIA_TYPES and record.file_id:
+            caption_tail = escape_clip(content, 500) if content else ""
+            caption = header + ("\n\n" + caption_tail if caption_tail else "")
+            return await self.send_media_with_fallback(
+                record.msg_type,
+                record.file_id,
+                caption,
+                chat_id=channel_id,
+                missing_note="В сообщении нет file_id.",
+                failure_note="Не удалось переслать медиа в канал.",
+            )
+        if content:
+            body = escape_clip(content, 3000)
+        else:
+            body = f"<i>[{html.escape(record.msg_type)}]</i>"
+        return await self._send_text(
+            f"{header}\n\n{body}", chat_id=channel_id
+        )
 
     async def forward_replied_media(
         self,
@@ -3933,7 +5098,107 @@ class BusinessLogger:
             exc,
             exc_info=exc if isinstance(exc, BaseException) else None,
         )
+        # Alert the owner about unexpected errors, at most once per minute.
+        # Brief polling conflicts during Render deploys are expected and skipped.
+        if exc is not None and not isinstance(exc, TelegramConflictError):
+            now = int(time.time())
+            if now - self._last_error_alert_at >= ERROR_ALERT_INTERVAL:
+                self._last_error_alert_at = now
+                exc_text = f"{type(exc).__name__}: {exc}"
+                await self._send_text(
+                    "⚠️ <b>Ошибка в боте</b>\n\n"
+                    f"<code>{escape_clip(exc_text, 500)}</code>\n"
+                    f"update_id: <code>{getattr(update, 'update_id', None)}</code>\n\n"
+                    "<i>Подробности — в логах Render.</i>",
+                    chat_id=self.owner_id,
+                )
         return True
+
+
+# ---------------------------------------------------------------------------
+# Background jobs: expiry reminders and old-message retention
+# ---------------------------------------------------------------------------
+
+
+async def notify_expiring_subscriptions(
+    service: BusinessLogger, *, now: int | None = None
+) -> int:
+    """Notify users whose timed subscription ends within the next 24 hours.
+
+    Each user is reminded once per paid period: ``expiry_notified_for`` stores
+    the ``paid_until`` value that was already announced, so renewals (with a
+    new ``paid_until``) trigger a fresh reminder near the new end date.
+    """
+    timestamp = int(time.time()) if now is None else now
+    rows = await service.db.get_expiring_subscriptions(now=timestamp)
+    sent = 0
+    for row in rows:
+        user_id = int(row["user_id"])
+        paid_until = int(row["paid_until"])
+        text = format_subscription_expiring(user_id, paid_until, now=timestamp)
+        ok = await service._send_text(
+            text,
+            chat_id=user_id,
+            reply_markup=service._main_keyboard(user_id),
+        )
+        await service.db.mark_expiry_notified(user_id, paid_until)
+        if ok:
+            sent += 1
+            logger.info(
+                "Напоминание об окончании подписки: user=%s paid_until=%s",
+                user_id,
+                paid_until,
+            )
+    return sent
+
+
+async def expiry_reminder_loop(
+    service: BusinessLogger, interval: float = BACKGROUND_CHECK_INTERVAL
+) -> None:
+    while True:
+        try:
+            await notify_expiring_subscriptions(service)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Ошибка проверки истекающих подписок")
+        await asyncio.sleep(interval)
+
+
+async def run_message_retention_once(
+    db: Database,
+    days: int,
+    *,
+    now: int | None = None,
+) -> int:
+    """Delete saved messages older than ``days`` days; 0 disables cleanup."""
+    if days <= 0:
+        return 0
+    timestamp = int(time.time()) if now is None else now
+    cutoff = timestamp - days * 86400
+    deleted = await db.delete_old_messages(cutoff)
+    if deleted:
+        logger.info(
+            "Очистка старых сообщений: удалено %s записей старше %s дн.",
+            deleted,
+            days,
+        )
+    return deleted
+
+
+async def message_retention_loop(
+    db: Database,
+    days: int,
+    interval: float = MESSAGE_RETENTION_INTERVAL,
+) -> None:
+    while True:
+        try:
+            await run_message_retention_once(db, days)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Ошибка очистки старых сообщений")
+        await asyncio.sleep(interval)
 
 
 # ---------------------------------------------------------------------------
@@ -3983,7 +5248,11 @@ def resolve_self_ping_url() -> str | None:
     return None
 
 
-async def self_ping_loop(url: str, interval: float = SELF_PING_INTERVAL) -> None:
+async def self_ping_loop(
+    url: str,
+    interval: float = SELF_PING_INTERVAL,
+    on_failure: Any = None,
+) -> None:
     timeout = aiohttp.ClientTimeout(total=30)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         while True:
@@ -3995,6 +5264,15 @@ async def self_ping_loop(url: str, interval: float = SELF_PING_INTERVAL) -> None
                 raise
             except Exception as exc:
                 logger.warning("Self-ping %s не удался: %s", url, exc)
+                if on_failure is not None:
+                    try:
+                        await on_failure(
+                            "⚠️ <b>Self-ping не удался</b>\n"
+                            f"URL: <code>{escape_clip(url, 200)}</code>\n"
+                            f"Ошибка: <code>{escape_clip(str(exc), 300)}</code>"
+                        )
+                    except Exception:
+                        logger.exception("Не удалось отправить алерт о self-ping")
 
 
 # ---------------------------------------------------------------------------
@@ -4026,30 +5304,54 @@ async def main() -> None:
         turso_token=settings.turso_auth_token or None,
     )
     runner: web.AppRunner | None = None
-    self_ping_task: asyncio.Task[None] | None = None
+    background_tasks: list[asyncio.Task[None]] = []
 
     try:
         await db.connect()
         runner = await start_health_server(settings.port)
-
-        self_ping_url = resolve_self_ping_url()
-        if self_ping_url:
-            self_ping_task = asyncio.create_task(self_ping_loop(self_ping_url))
-            logger.info(
-                "Автопинг Render: %s каждые %s с",
-                self_ping_url,
-                SELF_PING_INTERVAL,
-            )
-
         me = await bot.get_me()
         service = BusinessLogger(
             bot=bot,
             db=db,
             owner_id=settings.owner_id,
             bot_username=me.username or "",
+            log_channel_id=settings.log_channel_id,
         )
         dispatcher = Dispatcher()
         dispatcher.include_router(service.router)
+
+        self_ping_url = resolve_self_ping_url()
+        if self_ping_url:
+            background_tasks.append(
+                asyncio.create_task(
+                    self_ping_loop(
+                        self_ping_url, on_failure=service.alert_owner
+                    )
+                )
+            )
+            logger.info(
+                "Автопинг Render: %s каждые %s с",
+                self_ping_url,
+                SELF_PING_INTERVAL,
+            )
+
+        background_tasks.append(
+            asyncio.create_task(expiry_reminder_loop(service))
+        )
+        if settings.message_retention_days > 0:
+            background_tasks.append(
+                asyncio.create_task(
+                    message_retention_loop(db, settings.message_retention_days)
+                )
+            )
+            logger.info(
+                "Автоочистка сообщений: старше %s дн.",
+                settings.message_retention_days,
+            )
+        else:
+            logger.info("Автоочистка сообщений отключена (MESSAGE_RETENTION_DAYS=0)")
+        if settings.log_channel_id is not None:
+            logger.info("Логирование сообщений в канал: %s", settings.log_channel_id)
 
         logger.info(
             "Бот @%s (id=%s) запущен; OWNER_ID=%s; БД=%s",
@@ -4058,12 +5360,30 @@ async def main() -> None:
             settings.owner_id,
             db.label,
         )
+        startup_lines = [
+            "🚀 <b>Бот запущен</b>",
+            f"Бот: @{escape_clip(me.username or '?', 64)}",
+            f"БД: <code>{escape_clip(db.label, 200)}</code>",
+        ]
+        if settings.log_channel_id is not None:
+            startup_lines.append(
+                f"Канал логов: <code>{settings.log_channel_id}</code>"
+            )
+        if settings.message_retention_days > 0:
+            startup_lines.append(
+                f"Автоочистка сообщений: {settings.message_retention_days} дн."
+            )
+        else:
+            startup_lines.append("Автоочистка сообщений: выключена")
+        await service.alert_owner("\n".join(startup_lines))
+
         await dispatcher.start_polling(bot, allowed_updates=ALLOWED_UPDATES)
     finally:
-        if self_ping_task is not None:
-            self_ping_task.cancel()
+        for task in background_tasks:
+            task.cancel()
+        for task in background_tasks:
             with suppress(asyncio.CancelledError):
-                await self_ping_task
+                await task
         if runner is not None:
             await runner.cleanup()
         await db.close()
